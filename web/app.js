@@ -51,6 +51,18 @@ let operationId = null;
 let canReturnToChat = false;
 let latestChatSnapshot = null;
 let messageCursor = 0;
+// The DOM holds only the messages [messageWindowStart, messageCursor), because the cost
+// of every layout grows with the number of rendered messages.
+let messageWindowStart = 0;
+let renderedMessages = [];
+// Set while the reader is away in older messages, so that polling leaves the window alone.
+let messagesDetached = false;
+// Changes whenever the transcript is cleared, to discard pages fetched for the old one.
+let transcriptGeneration = 0;
+let transcriptRequest = null;
+let announceTimer = null;
+const messagePageSize = 256;
+const maxRenderedMessages = 2 * messagePageSize;
 let messageEpoch = null;
 let lastRenderedMessageDate = null;
 let lastRenderedMessageSender = '';
@@ -973,12 +985,22 @@ function updateSendButton() {
     || sendingMessage || !chatText.value.trim();
 }
 
-function clearConversationMessages() {
+function resetRenderedMessages() {
   conversation.replaceChildren();
   messageCursor = 0;
-  messageEpoch = null;
+  messageWindowStart = 0;
+  renderedMessages = [];
+  messagesDetached = false;
   lastRenderedMessageDate = null;
   lastRenderedMessageSender = '';
+}
+
+function clearConversationMessages() {
+  transcriptGeneration += 1;
+  // A page still in flight for the old transcript must not delay the next one.
+  transcriptRequest = null;
+  resetRenderedMessages();
+  messageEpoch = null;
 }
 
 function formatChatClock(date) {
@@ -986,49 +1008,254 @@ function formatChatClock(date) {
   return `${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 
-function appendMessages(items) {
-  const distanceFromBottom = conversation.scrollHeight - conversation.scrollTop - conversation.clientHeight;
-  const followLatest = conversation.scrollHeight === 0 || distanceFromBottom <= 80;
-  for (const item of items) {
-    const timestamp = Number.isFinite(item.time) ? new Date(item.time * 1000) : null;
-    const validTimestamp = timestamp && Number.isFinite(timestamp.getTime());
-    const localDate = validTimestamp ? formatChatDate(timestamp) : null;
-    const isSystem = isSystemSender(item.sender);
-    if (localDate && lastRenderedMessageDate && localDate !== lastRenderedMessageDate) {
-      const divider = document.createElement('div');
-      divider.className = 'message-date-divider';
-      divider.setAttribute('role', 'separator');
-      divider.textContent = `${timestamp.getFullYear()}년 ${timestamp.getMonth() + 1}월 ${timestamp.getDate()}일`;
-      conversation.append(divider);
-    }
-    const card = document.createElement('article');
-    const continuation = !isSystem && Boolean(localDate)
-      && localDate === lastRenderedMessageDate
-      && item.sender === lastRenderedMessageSender;
-    card.className = `entry${item.sender === '나' ? ' mine' : ''}${isSystem ? ' system' : ''} ${continuation ? 'group-continuation' : 'group-start'}`;
-    card.setAttribute('aria-label', isSystem ? systemSenders[item.sender] : item.sender === '나' ? '내가 보낸 메시지' : `${item.sender}가 보낸 메시지`);
-    if (validTimestamp) {
-      const time = document.createElement('time');
-      time.dateTime = timestamp.toISOString();
-      time.title = formatTime(item.time);
-      time.textContent = formatChatClock(timestamp);
-      time.setAttribute('aria-label', `${formatChatClock(timestamp)} · ${item.sender}`);
-      card.append(time);
-    }
-    const body = document.createElement('div');
-    appendMessageBody(body, item.text);
-    card.append(body);
-    conversation.append(card);
-    messageCursor += 1;
-    if (localDate) lastRenderedMessageDate = localDate;
-    lastRenderedMessageSender = isSystem || !localDate ? '' : item.sender;
+function messageTimestamp(item) {
+  const timestamp = Number.isFinite(item.time) ? new Date(item.time * 1000) : null;
+  return timestamp && Number.isFinite(timestamp.getTime()) ? timestamp : null;
+}
+
+function createDateDivider(timestamp) {
+  const divider = document.createElement('div');
+  divider.className = 'message-date-divider';
+  divider.setAttribute('role', 'separator');
+  divider.textContent = `${timestamp.getFullYear()}년 ${timestamp.getMonth() + 1}월 ${timestamp.getDate()}일`;
+  return divider;
+}
+
+function entryClassName(item, continuation) {
+  return `entry${item.sender === '나' ? ' mine' : ''}${isSystemSender(item.sender) ? ' system' : ''} ${continuation ? 'group-continuation' : 'group-start'}`;
+}
+
+function continuesGroup(item, localDate, previousDate, previousSender) {
+  return !isSystemSender(item.sender) && Boolean(localDate)
+    && localDate === previousDate
+    && item.sender === previousSender;
+}
+
+// Builds one message, given the date and sender shown before it.
+function createMessage(item, previousDate, previousSender) {
+  const timestamp = messageTimestamp(item);
+  const localDate = timestamp ? formatChatDate(timestamp) : null;
+  const isSystem = isSystemSender(item.sender);
+  const divider = localDate && previousDate && localDate !== previousDate
+    ? createDateDivider(timestamp) : null;
+  const card = document.createElement('article');
+  card.className = entryClassName(item, continuesGroup(item, localDate, previousDate, previousSender));
+  card.setAttribute('aria-label', isSystem ? systemSenders[item.sender] : item.sender === '나' ? '내가 보낸 메시지' : `${item.sender}가 보낸 메시지`);
+  if (timestamp) {
+    const time = document.createElement('time');
+    time.dateTime = timestamp.toISOString();
+    time.title = formatTime(item.time);
+    time.textContent = formatChatClock(timestamp);
+    time.setAttribute('aria-label', `${formatChatClock(timestamp)} · ${item.sender}`);
+    card.append(time);
   }
-  if (items.length && followLatest) conversation.scrollTop = conversation.scrollHeight;
+  const body = document.createElement('div');
+  appendMessageBody(body, item.text);
+  card.append(body);
+  return {
+    item, card, divider,
+    date: localDate || previousDate,
+    sender: isSystem || !localDate ? '' : item.sender,
+  };
+}
+
+function messageNodes(rendered) {
+  return rendered.divider ? [rendered.divider, rendered.card] : [rendered.card];
+}
+
+function dropRenderedMessages(from, count) {
+  for (const rendered of renderedMessages.splice(from, count)) {
+    for (const node of messageNodes(rendered)) node.remove();
+  }
+}
+
+// Old messages are not news: keep a screen reader from reading them out as they load.
+function silenceConversation() {
+  conversation.setAttribute('aria-live', 'off');
+  clearTimeout(announceTimer);
+  announceTimer = setTimeout(() => conversation.setAttribute('aria-live', 'polite'), 100);
+}
+
+function transcriptAtBottom() {
+  return conversation.scrollHeight === 0
+    || conversation.scrollHeight - conversation.scrollTop - conversation.clientHeight <= 80;
+}
+
+// Adds messages at the end of the window. `follow` scrolls to them; otherwise the reader
+// stays where they are.
+function appendMessages(items, follow = transcriptAtBottom()) {
+  for (const item of items) {
+    const rendered = createMessage(item, lastRenderedMessageDate, lastRenderedMessageSender);
+    for (const node of messageNodes(rendered)) conversation.append(node);
+    renderedMessages.push(rendered);
+    messageCursor += 1;
+    lastRenderedMessageDate = rendered.date;
+    lastRenderedMessageSender = rendered.sender;
+  }
   if (items.length && ['failed', 'disconnected', 'closed'].includes(latestChatSnapshot?.phase)) {
+    // Shown before scrolling: a hidden element cannot be scrolled.
     conversation.hidden = false;
     chatView.dataset.chatBody = 'messages';
   }
+  const excess = renderedMessages.length - maxRenderedMessages;
+  if (excess > 0) {
+    const heightBefore = follow ? 0 : conversation.scrollHeight;
+    dropRenderedMessages(0, excess);
+    messageWindowStart += excess;
+    const first = renderedMessages[0];
+    first.card.className = entryClassName(first.item, false);
+    if (!follow) conversation.scrollTop += conversation.scrollHeight - heightBefore;
+  }
+  if (items.length && follow) conversation.scrollTop = conversation.scrollHeight;
 }
+
+// Adds an older page above the window without moving what the reader is looking at.
+function prependMessages(items) {
+  if (!items.length) return;
+  const heightBefore = conversation.scrollHeight;
+  const topBefore = conversation.scrollTop;
+  silenceConversation();
+  let date = null;
+  let sender = '';
+  const older = items.map((item) => {
+    const rendered = createMessage(item, date, sender);
+    ({ date, sender } = rendered);
+    return rendered;
+  });
+  // The former first message may now continue a group, and a new day may start below.
+  const first = renderedMessages[0];
+  if (first) {
+    const continuation = continuesGroup(first.item, first.date, date, sender);
+    first.card.className = entryClassName(first.item, continuation);
+  }
+  const dated = renderedMessages.find((rendered) => messageTimestamp(rendered.item));
+  if (dated && !dated.divider && date && dated.date !== date) {
+    dated.divider = createDateDivider(messageTimestamp(dated.item));
+    dated.card.before(dated.divider);
+  }
+  conversation.prepend(...older.flatMap(messageNodes));
+  renderedMessages = older.concat(renderedMessages);
+  messageWindowStart -= items.length;
+  conversation.scrollTop = topBefore + conversation.scrollHeight - heightBefore;
+  const excess = renderedMessages.length - maxRenderedMessages;
+  if (excess > 0) {
+    dropRenderedMessages(maxRenderedMessages, excess);
+    messageCursor -= excess;
+    messagesDetached = true;
+    const last = renderedMessages[renderedMessages.length - 1];
+    lastRenderedMessageDate = last.date;
+    lastRenderedMessageSender = last.sender;
+  }
+}
+
+async function fetchMessages(ownerOperationId, start) {
+  const response = await request('/api/chat/messages', `${ownerOperationId}\n${start}`);
+  if (!response.ok) throw new Error('messages unavailable');
+  return response.json();
+}
+
+// Page loads run one at a time, so that each one starts from a settled window.
+function holdTranscript(load) {
+  const settled = load.catch(() => {}).then(() => {
+    if (transcriptRequest === settled) transcriptRequest = null;
+  });
+  transcriptRequest = settled;
+  return load;
+}
+
+// Fetches until the newest of `count` messages is shown. The first load, and a reader who
+// follows the chat and is more than a page behind, jump straight to the newest page.
+async function loadLatestMessages(count, isCurrent) {
+  while (transcriptRequest && isCurrent()) await transcriptRequest;
+  if (isCurrent()) await holdTranscript(loadLatestPages(count, isCurrent));
+}
+
+async function loadLatestPages(count, isCurrent) {
+  const ownerOperationId = operationId;
+  let mayJump = true;
+  while (messageCursor < count) {
+    if (messagesDetached) return;
+    const following = transcriptAtBottom();
+    if (!following && renderedMessages.length >= maxRenderedMessages) {
+      messagesDetached = true;
+      return;
+    }
+    const jump = mayJump && count - messageCursor > messagePageSize
+      && (following || !renderedMessages.length);
+    const start = jump ? count - messagePageSize : messageCursor;
+    const generation = transcriptGeneration;
+    const items = await fetchMessages(ownerOperationId, start);
+    if (!isCurrent() || generation !== transcriptGeneration) return;
+    if (!items.length) {
+      if (!jump) return;
+      // The count includes entries that are not in the history, such as connection notices.
+      // With a page or more of them there is nothing to jump to, so read on from here.
+      mayJump = false;
+      continue;
+    }
+    // The reader may have scrolled while the page was on its way.
+    const follow = transcriptAtBottom();
+    if (jump) {
+      if (!follow && renderedMessages.length) continue;
+      if (renderedMessages.length) silenceConversation();
+      resetRenderedMessages();
+      messageCursor = messageWindowStart = start;
+      appendMessages(items, true);
+    } else {
+      appendMessages(follow ? items : items.slice(0, maxRenderedMessages - renderedMessages.length), follow);
+    }
+  }
+}
+
+// Loads the page next to the window when the reader reaches that end of it.
+async function loadAdjacentMessages() {
+  if (transcriptRequest || conversation.hidden || !operationId) return;
+  const older = conversation.scrollTop < 400 && messageWindowStart > 0;
+  if (!older && !(messagesDetached && transcriptAtBottom())) return;
+  const generation = transcriptGeneration;
+  const start = older ? Math.max(0, messageWindowStart - messagePageSize) : messageCursor;
+  const load = fetchMessages(operationId, start).then((items) => {
+    if (generation !== transcriptGeneration) return;
+    if (older) {
+      prependMessages(items.slice(0, messageWindowStart - start));
+      return;
+    }
+    silenceConversation();
+    appendMessages(items, false);
+    if (items.length < messagePageSize || messageCursor >= (latestChatSnapshot?.messageCount || 0)) {
+      messagesDetached = false;
+    }
+  });
+  // The next scroll, wheel or key press tries again.
+  await holdTranscript(load).catch(() => {});
+}
+
+// Takes a reader who is away in older messages back to the newest one.
+async function showLatestMessages() {
+  const generation = transcriptGeneration;
+  // A jump clears the window but not the transcript, so the generation still matches.
+  const isCurrent = () => generation === transcriptGeneration;
+  // A page already on its way would take the window away again.
+  while (transcriptRequest && isCurrent()) await transcriptRequest;
+  if (!isCurrent()) return;
+  messagesDetached = false;
+  conversation.scrollTop = conversation.scrollHeight;
+  await loadLatestMessages(latestChatSnapshot?.messageCount || 0, isCurrent).catch(() => {
+    if (isCurrent()) messagesDetached = true;
+  });
+}
+
+conversation.addEventListener('scroll', loadAdjacentMessages, { passive: true });
+// At the very top or bottom, scrolling further raises no scroll event.
+conversation.addEventListener('wheel', loadAdjacentMessages, { passive: true });
+conversation.addEventListener('keydown', (event) => {
+  if (event.key === 'End' && messagesDetached) {
+    event.preventDefault();
+    showLatestMessages();
+  } else {
+    loadAdjacentMessages();
+  }
+});
 
 function setTextIfChanged(element, text) {
   if (element.textContent !== text) element.textContent = text;
@@ -1207,7 +1434,8 @@ async function pollChat() {
   if (!operationId) return;
   const polledOperationId = operationId;
   const polledIdentityId = identityId.textContent.trim();
-  const polledGeneration = pollGeneration;
+  let polledGeneration = pollGeneration;
+  let messagesFailed = false;
   const isCurrentPoll = () => pollGeneration === polledGeneration
     && operationId === polledOperationId
     && identityId.textContent.trim() === polledIdentityId;
@@ -1229,23 +1457,23 @@ async function pollChat() {
     const snapshot = await response.json();
     if (!isCurrentPoll()) return;
     updateChatView(snapshot);
+    // A terminal phase stops polling, but the messages that came before it still load.
+    polledGeneration = pollGeneration;
     if (['merge-queued', 'merging'].includes(snapshot.historyRestoreState)) {
       rememberRestoreJob(polledOperationId);
     } else if (snapshot.historyRestoreState === 'completed' || snapshot.historyRestoreState === 'failed') {
       forgetRestoreJob(polledIdentityId, polledOperationId);
     }
     if (snapshot.messageCount > messageCursor) {
-      const messages = await request('/api/chat/messages', `${polledOperationId}\n${messageCursor}`);
-      if (!isCurrentPoll()) return;
-      if (!messages.ok) throw new Error('messages unavailable');
-      const entries = await messages.json();
-      if (!isCurrentPoll()) return;
-      appendMessages(entries);
+      messagesFailed = true;
+      await loadLatestMessages(snapshot.messageCount, isCurrentPoll);
+      messagesFailed = false;
     }
   } catch (_) {
     if (isCurrentPoll() && !missingRestoreJob) chatStatus.textContent = '로컬 프로그램에서 연결 상태를 읽지 못했습니다.';
   }
-  if (isCurrentPoll() && operationId && (!['failed', 'disconnected', 'closed'].includes(lastPhase)
+  if (isCurrentPoll() && operationId && (messagesFailed
+    || !['failed', 'disconnected', 'closed'].includes(lastPhase)
     || ['merge-queued', 'merging'].includes(latestChatSnapshot?.historyRestoreState))) {
     const timerGeneration = polledGeneration;
     pollTimer = setTimeout(() => {
@@ -1835,6 +2063,7 @@ sendForm.addEventListener('submit', async (event) => {
       throw new Error('send failed');
     }
     if (!isCurrentSend()) return;
+    if (messagesDetached) showLatestMessages();
     if (chatText.value === text) {
       chatText.value = '';
       resizeChatInput();
