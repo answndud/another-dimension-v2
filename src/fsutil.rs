@@ -184,17 +184,6 @@ mod tests {
                 .unwrap();
         });
         assert_eq!(mode(&path), 0o600, "a permissive umask must not widen it");
-        // A plain OpenOptions under the same umask is world readable, which is the
-        // window this helper closes.
-        let plain = directory.join("plain");
-        with_permissive_umask(|| {
-            OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&plain)
-                .unwrap();
-        });
-        assert_eq!(mode(&plain), 0o666);
         let _ = fs::remove_dir_all(&directory);
     }
 

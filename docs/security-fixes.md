@@ -130,7 +130,7 @@
 - 발견: 재연결 비밀에서 파생된 토픽과 서명 키가 시간과 무관하게 고정이었습니다.
 - 영향: relay 운영자는 같은 토픽·키가 반복되는 것으로 한 쌍의 재연결을 몇 달이고 이어서 추적할 수 있었습니다. 또 relay가 저장해 둔 오래된 이벤트를 다시 보내도 수신 측이 시각을 보지 않았습니다.
 - 수정(프로토콜 v3에 합류, 버전 올림 없음): 재연결 비밀에서 6시간 epoch마다 다른 토픽과 키를 HKDF로 파생합니다(`EPOCH_INFO`). 이전·현재·다음 epoch 세 곳을 구독하고 현재 epoch에 게시하므로, 시계가 5분 이내로 맞는 두 기기는 epoch 경계에서도 만납니다. 수신 측은 (작성자 키, 토픽 태그)가 같은 epoch의 쌍인지 확인하고, 생성 시각이 5분 이내인 이벤트만 받습니다. 처음 초대 코드는 한 번만 쓰이므로 epoch를 쓰지 않습니다. 중복 방지 집합이 가득 차면 연결을 끝내던 동작은 오래된 항목을 버리도록 바꿨습니다(채워서 연결을 끊는 공격 방지).
-- 회귀 테스트: epoch마다 토픽·키가 다르고 다른 비밀과 겹치지 않는 테스트 3개, 경계 시계 어긋남 테스트(`two_clocks_that_disagree_across_an_epoch_boundary_still_find_each_other`, `clocks_more_than_one_epoch_apart_do_not_meet`), 수신 검증 테스트(`an_event_older_than_the_window_is_ignored_as_a_replay`, `an_event_dated_too_far_ahead_is_ignored_too`, `replayed_events_cannot_fix_the_attempt_or_end_the_rendezvous`, `an_event_mixing_one_epochs_key_with_another_epochs_topic_is_ignored`, `flooding_the_topic_with_valid_events_does_not_end_the_rendezvous`). 변이 검사: 신선도 검사 제거 시 3개, 쌍 검사 완화 시 1개, `seen` 초과 오류 복원 시 1개가 해당 테스트만 실패하는 것을 확인했습니다.
+- 회귀 테스트: epoch마다 토픽·키가 다르고 다른 비밀과 겹치지 않는 테스트 3개, 경계 시계 어긋남 테스트(`two_clocks_that_disagree_across_an_epoch_boundary_still_find_each_other`), 구독 범위 테스트(`a_reconnect_listens_on_the_epochs_before_at_and_after_the_current_one`), 수신 검증 테스트(`an_event_dated_too_far_ahead_is_ignored_too`, `replayed_events_cannot_fix_the_attempt_or_end_the_rendezvous`, `an_event_mixing_one_epochs_key_with_another_epochs_topic_is_ignored`, `flooding_the_topic_with_valid_events_does_not_end_the_rendezvous`). 변이 검사: 신선도 검사 제거 시 2개(중복 테스트를 정리한 뒤 2026-12-25에 다시 확인), 쌍 검사 완화 시 1개, `seen` 초과 오류 복원 시 1개가 해당 테스트만 실패하는 것을 확인했습니다.
 - 남은 한계: 같은 epoch 안에서는 토픽이 같아 연결 가능합니다. **시계가 5분 넘게 어긋난 두 기기는 만나지 못합니다**(5분 신선도 검사가 첫 초대를 포함한 모든 랑데부 이벤트에 걸리기 때문이며, 이전 문장의 "한 epoch(6시간)"은 틀린 서술이었습니다. 30분 뒤 일반 오류로 끝나고 원인은 화면에 나오지 않습니다). 이벤트 시각의 5분 허용 범위는 재전송을 완전히 막지 못하고 세션 인증이 최종 방어입니다. 실제 relay와 실제 기기는 검증하지 못했습니다.
 
 ## SF-017 relay와 구독자에게 메시지 길이와 이 프로그램의 흔적이 그대로 보임
@@ -176,7 +176,7 @@
   4. 프런트엔드는 "시스템 발신자" 판정을 한 함수로 모았고, 연결 안내의 접근성 레이블을 "연결 상태 안내"로 따로 둡니다(신원 변경 안내와 구분).
 - **조사 중 틀린 가정을 바로잡았습니다.** 처음에는 순번이 곧 Noise nonce라고 가정하고 `set_receiving_nonce(순번)`을 썼는데, 순서가 바뀐 프레임을 받는 기존 테스트가 `Noise(Decrypt)`로 깨졌습니다. 측정해 보니 세션이 시작될 때 Noise 수신 nonce는 **3**이었습니다(핸드셰이크 뒤 신원 증명, 공개, 확인 프레임이 각각 nonce를 씀). 따라서 순번 `n`의 프레임은 nonce `3 + n`으로 암호화됩니다. 이 오프셋은 프로토콜 단계 수에 따라 달라지므로 하드코딩하지 않고 세션 시작 시점의 수신 nonce를 기준(`receive_base_nonce`)으로 저장합니다.
 - 회귀 테스트:
-  - `a_lost_frame_stops_delivery_only_until_the_gap_times_out`, `a_skipped_frame_that_arrives_late_is_ignored_and_cannot_be_replayed`, `a_gap_that_fills_in_time_is_not_skipped_and_nothing_is_reported_lost`, `several_separate_losses_are_each_counted`.
+  - `a_lost_frame_stops_delivery_only_until_the_gap_times_out`, `a_skipped_frame_that_arrives_late_is_ignored_and_cannot_be_replayed`, `several_separate_losses_are_each_counted`.
   - 키 갱신: `frames_keep_flowing_across_many_key_changes`, `a_hole_that_spans_a_key_change_is_crossed_with_the_right_key`, `the_real_key_change_interval_is_crossed_without_a_problem`(실제 간격 1,000을 넘겨 1,005개 송수신), `a_key_change_means_old_ciphertext_does_not_open_with_the_new_key`.
   - 세션 수준: `a_hole_that_never_fills_is_reported_as_lost_messages_after_the_delivered_ones`(메시지가 먼저, 알림이 그다음에 한 번), `a_gap_that_fills_in_time_reports_nothing_lost`.
   - 프런트엔드: 연결 안내가 시스템 항목처럼 보이고 접근성 레이블이 "연결 상태 안내"이며 서명 없음 표지가 붙지 않는다.
@@ -227,7 +227,7 @@
   - 문구는 바꾸지 않고, 네 가지 상태(수락, 대기, 거부, 불명)의 문구가 수신을 뜻하지 않는다는 구분을 지키도록 테스트로 고정했습니다.
   - `random_hex`는 건드리지 않았습니다. 이 값은 이벤트 태그로 **네트워크에 공개되는 값**이라 비밀이 아니고, 지우면 무엇이 비밀인지가 흐려집니다.
 - 회귀 테스트:
-  - `secret_hex_is_the_same_text_as_the_ordinary_hex`, `an_invite_code_still_round_trips_after_the_display_is_built_without_a_temporary`: 동작이 바뀌지 않았음을 확인한다.
+  - `an_invite_code_still_round_trips_after_the_display_is_built_without_a_temporary`: 동작이 바뀌지 않았음을 확인한다.
   - JS `a_relay_acceptance_is_never_worded_as_the_peer_having_received_the_message`: 수락 문구를 "전달되었습니다"로 바꾸면 실패하는 것을 확인했습니다.
 - **증명하지 못한 것:** 제로화가 실제로 일어났는지는 테스트하지 못했습니다. 해제된 힙 메모리를 안전하게 검사할 방법이 없어서, 위 테스트는 "동작이 같다"만 보장하고 "지워진다"는 코드 구조(임시 문자열이 없다)로만 보장합니다.
 - 남은 한계(의도적으로 하지 않은 것):
@@ -406,7 +406,7 @@
   2. `<style>` 블록을 `web/app.css`로 옮기고 `/app.css`로 제공하며 CSP를 `style-src 'self'`로 강화했습니다. 인라인 `style` 속성은 이미 없었고 스크립트는 CSSOM만 써서 막히지 않습니다.
   3. 오류 응답의 절대 경로를 `…/파일명`으로 가리고, 전체 오류는 터미널 로그에만 남깁니다. 파일명은 남겨서 사용자가 복구용 임시 파일을 직접 찾을 수 있습니다.
 - 회귀 테스트:
-  - `every_response_carries_the_security_headers_and_the_page_has_no_inline_style`: 페이지, 스타일시트, 스크립트, 404, 거절 응답 모두에 헤더가 있고 `unsafe-inline`이 없으며 페이지에 `<style>`·`style=`이 없다.
+  - `every_response_carries_the_security_headers`: 페이지, 스타일시트, 스크립트, 404, 거절 응답 모두에 헤더가 있고 `unsafe-inline`이 없다.
   - `paths_in_error_text_are_reduced_to_the_file_name`, `client_message_hides_the_directory_layout_of_the_machine`: 경로 가림.
   - JS: 페이지가 `/app.css`를 링크하고 인라인 스타일, `setAttribute('style')`, `innerHTML` 대입이 없다.
   - 헤더 한 줄을 빼거나, CSP에 `unsafe-inline`을 되돌리거나, 경로 가림을 끄면 각각 테스트가 실패하는 것을 확인했습니다.
@@ -455,8 +455,9 @@
   3. 로그아웃은 모든 세션을 끝내고 새 연결 코드를 출력합니다. 현재 세션만 끝내는 방식은 선택하지 않았습니다. 복사된 토큰은 현재 세션의 토큰과 같은 문자열일 수 있어서, "다른 세션만 폐기"로는 막지 못하기 때문입니다.
   4. 토큰 무효는 401, 세션은 유효하지만 신원이 없으면 412로 나눴습니다. 화면은 401이면 세션 종료로 보고 연결 코드 화면으로 돌아가며(폴링도 멈춤), 412면 신원 로그인 화면을 보여 주고 세션은 유지합니다. 이전 세션에 대한 늦은 401은 현재 세션을 끝내지 않습니다.
 - 회귀 테스트:
-  - `session::tests`(8개): 유휴 만료와 경계, 사용하면 연장되지만 절대 수명은 넘지 못함, 개수 상한과 가장 오래 쓰지 않은 세션 제거, 만료된 세션은 개수에 포함되지 않음, 개별·전체 폐기.
-  - `send_tests::rejected_session_is_401_but_missing_identity_is_412`: 여러 경로에서 401과 412가 구분된다.
+  - `session::tests`(7개): 유휴 만료와 경계, 사용하면 연장되지만 절대 수명은 넘지 못함, 개수 상한과 가장 오래 쓰지 않은 세션 제거, 만료된 세션은 개수에 포함되지 않음, 개별 폐기. 전체 폐기는 아래 두 테스트가 확인한다.
+  - `send_tests::a_valid_session_without_an_identity_is_412`: 여러 경로에서 신원이 없으면 412다.
+  - `send_tests::assets_are_served_without_a_session_and_every_api_route_needs_one`: 모든 API 경로에서 잘못된 토큰은 401이다.
   - `send_tests::a_new_connection_code_ends_every_existing_session`: 새 코드가 기존 세션과 옛 코드를 모두 무효로 한다.
   - `send_tests::logout_ends_every_session_and_offers_a_new_connection_code`: 로그아웃 후 모든 토큰이 무효이고 새 코드로 다시 연결된다.
   - 프런트엔드(6개): 401이면 연결 코드 화면으로 돌아가고, 오래된 세션의 401은 무시하며, 412는 세션을 유지하고, 로그아웃 후 연결 코드 화면으로 가며, 세션 종료 뒤 폴링이 다시 예약되지 않는다.
