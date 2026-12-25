@@ -118,8 +118,8 @@ pub(crate) fn import_backup_bundle_stream<R: Read>(
                     mac.update(&buffer[..size]);
                     remaining -= size as u64;
                 }
+                // Not synced: the copy is read back here and removed before returning.
                 child_file.flush()?;
-                child_file.sync_all()?;
                 child_file.seek(SeekFrom::Start(0))?;
                 let (peer_id, staging, links) =
                     decode_backup_stream(identity, &mut child_file, None)?;

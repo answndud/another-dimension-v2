@@ -7,6 +7,7 @@ use super::*;
 const STAGED_PLAIN_FIXED: usize = 8 + 1 + 4 + 1;
 const STAGED_PROOF_BYTES: usize = 16 + 32 + 32 + 64;
 const AEAD_TAG_BYTES: usize = 16;
+const STAGING_BUFFER_BYTES: usize = 64 * 1024;
 const RESTORE_INDEX_LABEL: &[u8] = b"another-dimension-v2/restore-merge-index-hmac/v1";
 /// Smallest and largest encrypted record the reader accepts (nonce excluded). The largest
 /// is a signed message of the longest accepted text, tag included.
@@ -21,6 +22,12 @@ pub(crate) struct RestoreStaging {
     pub(crate) identity_id: String,
     pub(crate) peer_id: String,
     pub(crate) request_id: String,
+    cipher: ChaCha20Poly1305,
+    /// Records appended but not yet written to `file`. Ciphertext only.
+    pending: Vec<u8>,
+    /// Reads `file` once it is complete, from `read_position` on.
+    reader: Option<std::io::BufReader<File>>,
+    read_position: u64,
     pub(crate) key: Zeroizing<[u8; 32]>,
     pub(crate) count: u64,
     pub(crate) read_index: u64,
@@ -75,6 +82,11 @@ impl RestoreStaging {
                 identity_id,
                 peer_id: peer_id.to_ascii_lowercase(),
                 request_id: request_id.to_ascii_lowercase(),
+                cipher: ChaCha20Poly1305::new_from_slice(key.as_ref())
+                    .map_err(|_| io::Error::other("restore staging key unavailable"))?,
+                pending: Vec::new(),
+                reader: None,
+                read_position: 0,
                 key,
                 count: 0,
                 read_index: 0,
@@ -99,9 +111,8 @@ impl RestoreStaging {
         }
         let plaintext = encode_history_plain(message)?;
         let nonce = random_nonce()?;
-        let cipher = ChaCha20Poly1305::new_from_slice(self.key.as_ref())
-            .map_err(|_| io::Error::other("restore staging key unavailable"))?;
-        let encrypted = cipher
+        let encrypted = self
+            .cipher
             .encrypt(
                 Nonce::from_slice(&nonce),
                 Payload {
@@ -117,9 +128,13 @@ impl RestoreStaging {
             .map_err(|_| io::Error::other("restore staging encryption failed"))?;
         let length = u32::try_from(encrypted.len())
             .map_err(|_| invalid_data("restore staging record is too large"))?;
-        self.file.write_all(&length.to_be_bytes())?;
-        self.file.write_all(&nonce)?;
-        self.file.write_all(&encrypted)?;
+        self.pending.extend_from_slice(&length.to_be_bytes());
+        self.pending.extend_from_slice(&nonce);
+        self.pending.extend_from_slice(&encrypted);
+        if self.pending.len() >= STAGING_BUFFER_BYTES {
+            self.file.write_all(&self.pending)?;
+            self.pending.clear();
+        }
         self.count = self
             .count
             .checked_add(1)
@@ -128,8 +143,9 @@ impl RestoreStaging {
     }
 
     pub(crate) fn finish(&mut self) -> io::Result<()> {
-        self.file.flush()?;
-        self.file.sync_all()?;
+        // Not synced: staging is never read by another process. After a crash it is only
+        // ever deleted.
+        self.file.write_all(&std::mem::take(&mut self.pending))?;
         self.file.seek(SeekFrom::Start(0))?;
         let mut magic = [0; RESTORE_STAGING_MAGIC.len()];
         self.file.read_exact(&mut magic)?;
@@ -137,17 +153,19 @@ impl RestoreStaging {
             return Err(invalid_data("invalid restore staging header"));
         }
         self.read_end = self.file.metadata()?.len();
-        self.file
-            .seek(SeekFrom::Start(RESTORE_STAGING_MAGIC.len() as u64))?;
+        self.reader = Some(std::io::BufReader::with_capacity(
+            STAGING_BUFFER_BYTES,
+            self.file.try_clone()?,
+        ));
         self.finished = true;
-        Ok(())
+        self.rewind()
     }
 
     pub(crate) fn next_record(&mut self) -> io::Result<Option<StoredMessage>> {
-        if !self.finished {
+        let Some(reader) = self.reader.as_mut() else {
             return Err(invalid_data("restore staging is not complete"));
-        }
-        let position = self.file.stream_position()?;
+        };
+        let position = self.read_position;
         if position == self.read_end {
             if self.read_index != self.count {
                 return Err(invalid_data("restore staging record count mismatch"));
@@ -158,7 +176,7 @@ impl RestoreStaging {
             return Err(invalid_data("restore staging is truncated"));
         }
         let mut length = [0; 4];
-        self.file.read_exact(&mut length)?;
+        reader.read_exact(&mut length)?;
         let length = u32::from_be_bytes(length) as usize;
         if !(STAGED_RECORD_MIN..=STAGED_RECORD_MAX).contains(&length)
             || self.read_end - position < 4 + NONCE_BYTES as u64 + length as u64
@@ -166,13 +184,11 @@ impl RestoreStaging {
             return Err(invalid_data("invalid restore staging record length"));
         }
         let mut nonce = [0; NONCE_BYTES];
-        self.file.read_exact(&mut nonce)?;
+        reader.read_exact(&mut nonce)?;
         let mut encrypted = vec![0; length];
-        self.file.read_exact(&mut encrypted)?;
-        let cipher = ChaCha20Poly1305::new_from_slice(self.key.as_ref())
-            .map_err(|_| invalid_data("restore staging key unavailable"))?;
+        reader.read_exact(&mut encrypted)?;
         let plain = Zeroizing::new(
-            cipher
+            self.cipher
                 .decrypt(
                     Nonce::from_slice(&nonce),
                     Payload {
@@ -188,16 +204,17 @@ impl RestoreStaging {
                 .map_err(|_| invalid_data("restore staging authentication failed"))?,
         );
         let message = decode_history_plain(&plain, false)?;
+        self.read_position = position + (4 + NONCE_BYTES + length) as u64;
         self.read_index += 1;
         Ok(Some(message))
     }
 
     pub(crate) fn rewind(&mut self) -> io::Result<()> {
-        if !self.finished {
+        let Some(reader) = self.reader.as_mut() else {
             return Err(invalid_data("restore staging is not complete"));
-        }
-        self.file
-            .seek(SeekFrom::Start(RESTORE_STAGING_MAGIC.len() as u64))?;
+        };
+        self.read_position = RESTORE_STAGING_MAGIC.len() as u64;
+        reader.seek(SeekFrom::Start(self.read_position))?;
         self.read_index = 0;
         Ok(())
     }
@@ -572,17 +589,13 @@ pub(crate) fn write_restore_sort_run(
         .open(&path)?;
     set_private_file(&file)?;
     let format = write_log_header(&mut file)?;
+    let mut cipher = RecordCipher::new(key, identity_id, peer_id, &format)?;
+    let mut buffered = std::io::BufWriter::new(&mut file);
     for (index, (_, message)) in items.drain(..).enumerate() {
-        file.write_all(&encode_record(
-            key,
-            identity_id,
-            peer_id,
-            index as u64,
-            &format,
-            &message,
-        )?)?;
+        buffered.write_all(&cipher.encode(index as u64, &message)?)?;
     }
-    file.sync_all()?;
+    // Scratch data like the rest of the staging directory, so not synced.
+    buffered.flush()?;
     Ok(path)
 }
 
@@ -592,6 +605,7 @@ pub(crate) fn merge_encrypted_runs(
     key: &[u8; 32],
     identity_id: &str,
     peer_id: &str,
+    durable: bool,
 ) -> io::Result<(u64, LogFormat)> {
     if input_paths.len() > RESTORE_MERGE_FAN_IN {
         return Err(invalid_data("too many restore sort inputs"));
@@ -623,19 +637,14 @@ pub(crate) fn merge_encrypted_runs(
         .open(output_path)?;
     set_private_file(&output)?;
     let format = write_log_header(&mut output)?;
+    let mut cipher = RecordCipher::new(key, identity_id, peer_id, &format)?;
+    let mut output = std::io::BufWriter::new(output);
     let mut output_index = 0u64;
     while let Some(Reverse((_, source))) = heap.pop() {
         let message = current[source]
             .take()
             .ok_or_else(|| invalid_data("restore sort cursor is unavailable"))?;
-        output.write_all(&encode_record(
-            key,
-            identity_id,
-            peer_id,
-            output_index,
-            &format,
-            &message,
-        )?)?;
+        output.write_all(&cipher.encode(output_index, &message)?)?;
         output_index = output_index
             .checked_add(1)
             .ok_or_else(|| invalid_data("restored history is too large"))?;
@@ -648,7 +657,11 @@ pub(crate) fn merge_encrypted_runs(
             heap.push(Reverse((next.unix_time, source)));
         }
     }
-    output.sync_all()?;
+    output.flush()?;
+    // Only an output that is going to replace a conversation has to survive a crash.
+    if durable {
+        output.get_ref().sync_all()?;
+    }
     Ok((output_index, format))
 }
 
@@ -675,7 +688,7 @@ pub(crate) fn add_restore_run_level(
         *serial = serial
             .checked_add(1)
             .ok_or_else(|| invalid_data("restore merge run counter overflow"))?;
-        merge_encrypted_runs(&inputs, &output, key, identity_id, peer_id)?;
+        merge_encrypted_runs(&inputs, &output, key, identity_id, peer_id, false)?;
         for input in inputs {
             std::fs::remove_file(input)?;
         }
@@ -873,6 +886,7 @@ impl History {
                         &self.key,
                         &self.identity_id,
                         &self.peer_id,
+                        false,
                     )?;
                     for input in group {
                         std::fs::remove_file(input)?;
@@ -897,6 +911,7 @@ impl History {
                 &self.key,
                 &self.identity_id,
                 &self.peer_id,
+                true,
             )?;
             let append_file = crate::fsutil::private_options()
                 .read(true)

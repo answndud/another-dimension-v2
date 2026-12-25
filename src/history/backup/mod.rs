@@ -216,6 +216,8 @@ impl History {
         file.read_exact(&mut magic)?;
         file.seek(SeekFrom::Start(0))?;
         require_legacy_opt_in(&magic, policy)?;
+        // The stream formats are read a small frame at a time.
+        let mut file = std::io::BufReader::new(file);
         if &magic == BACKUP_STREAM_MAGIC || &magic == BACKUP_STREAM_V6_MAGIC {
             let (peer_id, mut staging, links) = if &magic == BACKUP_STREAM_MAGIC {
                 decode_backup_stream(identity, &mut file, password)?
@@ -238,7 +240,8 @@ impl History {
         if &magic == BACKUP_STREAM_BUNDLE_V2_MAGIC {
             return import_backup_bundle_stream_v2(identity, &mut file);
         }
-        let bytes = read_legacy_backup(&mut file)?;
+        // Nothing but the magic has been read, ahead of the buffer.
+        let bytes = read_legacy_backup(file.get_mut())?;
         if bytes.starts_with(BACKUP_BUNDLE_MAGIC) {
             return Self::import_backup_bundle_with_info(identity, &bytes);
         }

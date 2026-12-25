@@ -2,11 +2,12 @@
 
 use super::*;
 
-pub(crate) struct BackupStreamWriter<'a, W> {
+pub(crate) struct BackupStreamWriter<'a, W: Write> {
     pub(crate) peer: [u8; 32],
-    pub(crate) key: Zeroizing<[u8; 32]>,
+    cipher: ChaCha20Poly1305,
     pub(crate) aad: Vec<u8>,
-    pub(crate) output: &'a mut W,
+    /// Buffered so that a frame does not cost several writes. Flushed by `finish`.
+    pub(crate) output: std::io::BufWriter<&'a mut W>,
     pub(crate) count: u64,
 }
 
@@ -36,6 +37,7 @@ impl<'a, W: Write> BackupStreamWriter<'a, W> {
         if password.is_some() {
             header.extend_from_slice(&salt);
         }
+        let mut output = std::io::BufWriter::new(output);
         output.write_all(&header)?;
         let key = match password {
             Some(password) => {
@@ -53,7 +55,8 @@ impl<'a, W: Write> BackupStreamWriter<'a, W> {
         aad.extend_from_slice(&file_id);
         let mut writer = Self {
             peer,
-            key,
+            cipher: ChaCha20Poly1305::new_from_slice(key.as_ref())
+                .map_err(|_| io::Error::other("backup key unavailable"))?,
             aad,
             output,
             count: 0,
@@ -96,9 +99,8 @@ impl<'a, W: Write> BackupStreamWriter<'a, W> {
 
     pub(crate) fn write_frame(&mut self, kind: u8, index: u64, plain: &[u8]) -> io::Result<()> {
         let nonce = random_nonce()?;
-        let cipher = ChaCha20Poly1305::new_from_slice(self.key.as_ref())
-            .map_err(|_| io::Error::other("backup key unavailable"))?;
-        let encrypted = cipher
+        let encrypted = self
+            .cipher
             .encrypt(
                 Nonce::from_slice(&nonce),
                 Payload {
@@ -351,13 +353,75 @@ pub(crate) fn verify_stream_staged_proofs(
         .chain(links.peer.iter().cloned())
         .map(|id| decode_peer_id(&id))
         .collect::<io::Result<Vec<_>>>()?;
+    let verify = |message: &StoredMessage| match message.proof {
+        Some(_) => verify_stored_proof(identity, peer_id, message, &local_aliases, &peer_aliases),
+        None => Ok(()),
+    };
+    // Follows the CPUs this process may use, so a single-core machine starts no thread.
+    let threads = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(MAX_VERIFY_THREADS);
+    let capacity = threads * VERIFY_RECORDS_PER_THREAD;
+    let mut batch = Vec::with_capacity(capacity);
     staging.rewind()?;
-    while let Some(message) = staging.next_record()? {
-        if message.proof.is_some() {
-            verify_stored_proof(identity, peer_id, &message, &local_aliases, &peer_aliases)?;
+    loop {
+        batch.clear();
+        let mut read_error = None;
+        while batch.len() < capacity {
+            match staging.next_record() {
+                Ok(Some(message)) => batch.push(message),
+                Ok(None) => break,
+                Err(error) => {
+                    read_error = Some(error);
+                    break;
+                }
+            }
+        }
+        // The records ahead of an unreadable one are judged first, as they were read first.
+        check_on_threads(&batch, threads, &verify)?;
+        if let Some(error) = read_error {
+            return Err(error);
+        }
+        if batch.len() < capacity {
+            break;
         }
     }
     staging.rewind()
+}
+
+const MAX_VERIFY_THREADS: usize = 8;
+/// Signatures handed to each thread at a time. Together with the thread limit this bounds
+/// the messages held in memory.
+const VERIFY_RECORDS_PER_THREAD: usize = 128;
+
+/// Applies `check` to every item on up to `threads` threads. The result is that of
+/// checking them one after another: the error of the first item that fails, whichever
+/// thread finishes first. A thread that panics is an error, never a pass.
+pub(crate) fn check_on_threads<T: Sync>(
+    items: &[T],
+    threads: usize,
+    check: &(impl Fn(&T) -> io::Result<()> + Sync),
+) -> io::Result<()> {
+    let check_part = |part: &[T]| part.iter().try_for_each(check);
+    if threads < 2 || items.len() < 2 {
+        return check_part(items);
+    }
+    std::thread::scope(|scope| {
+        let workers = items
+            .chunks(items.len().div_ceil(threads))
+            .map(|part| std::thread::Builder::new().spawn_scoped(scope, move || check_part(part)))
+            .collect::<Vec<_>>();
+        // Every thread is joined before the first failure is returned.
+        let results = workers
+            .into_iter()
+            .map(|worker| {
+                worker?
+                    .join()
+                    .map_err(|_| io::Error::other("backup verification stopped"))?
+            })
+            .collect::<Vec<io::Result<()>>>();
+        results.into_iter().collect()
+    })
 }
 
 pub(crate) fn export_staging_stream<W: Write>(

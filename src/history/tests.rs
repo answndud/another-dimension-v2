@@ -4214,3 +4214,83 @@ fn manual_anchor_cost_per_append_and_per_conversation_count() {
         started.elapsed() / count as u32
     );
 }
+
+#[test]
+fn signature_checks_on_several_threads_report_the_first_failure() {
+    let items: Vec<usize> = (0..64).collect();
+    let used = std::sync::Mutex::new(HashSet::new());
+    let error = super::check_on_threads(&items, 4, &|&item| {
+        used.lock().unwrap().insert(std::thread::current().id());
+        match item {
+            // The later failure is ready long before the earlier one.
+            5 => {
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                Err(io::Error::other("item 5"))
+            }
+            40 => Err(io::Error::other("item 40")),
+            _ => Ok(()),
+        }
+    })
+    .unwrap_err();
+    assert_eq!(error.to_string(), "item 5");
+    assert_eq!(used.lock().unwrap().len(), 4);
+
+    assert!(super::check_on_threads(&items, 4, &|_| Ok(())).is_ok());
+    assert!(super::check_on_threads(&items, 4, &|&item| {
+        assert_ne!(item, 63, "a verification thread that dies");
+        Ok(())
+    })
+    .is_err());
+}
+
+#[test]
+fn a_forged_signature_anywhere_in_a_large_backup_rejects_the_whole_import() {
+    let data = IsolatedData::new();
+    let (identity, _) = Identity::create().unwrap();
+    let (stranger, _) = Identity::create().unwrap();
+    let peer = Identity::create().unwrap().0.public_id();
+    // More than one batch of signatures, whatever the number of CPUs.
+    let messages: Vec<_> = (0..2_500)
+        .map(|index| super::sign_message(&identity, &peer, index, format!("m{index}")).unwrap())
+        .collect();
+    let unlinked = super::sign_message(&stranger, &peer, 1, "unlinked".into()).unwrap();
+    let path = data.0.join("forged.adbak");
+    let import = |changes: &[(usize, Option<&StoredMessage>)]| {
+        let mut messages = messages.clone();
+        for &(at, replacement) in changes {
+            match replacement {
+                Some(replacement) => messages[at] = replacement.clone(),
+                None => messages[at].proof.as_mut().unwrap().signature[0] ^= 1,
+            }
+        }
+        let links = super::BackupLinks::default();
+        let mut backup = Vec::new();
+        let mut writer =
+            super::BackupStreamWriter::new(&identity, &peer, None, &links, &mut backup).unwrap();
+        for message in &messages {
+            writer.write_message(message).unwrap();
+        }
+        writer.finish(messages.len() as u64, &links).unwrap();
+        drop(writer);
+        std::fs::write(&path, backup).unwrap();
+        History::import_backup_file(&identity, &path, None)
+    };
+    let bad_signature = "backup message signature failed";
+    let bad_key = "backup message uses an unlinked identity key or recipient";
+    for (changes, expected) in [
+        (vec![(0, None)], bad_signature),
+        (vec![(1_300, None)], bad_signature),
+        (vec![(2_499, None)], bad_signature),
+        (vec![(100, Some(&unlinked)), (2_400, None)], bad_key),
+        (vec![(100, None), (2_400, Some(&unlinked))], bad_signature),
+    ] {
+        assert_eq!(import(&changes).unwrap_err().to_string(), expected);
+        assert!(History::known_peer_ids(&identity).unwrap().is_empty());
+        let staging = super::data_directory()
+            .unwrap()
+            .join(identity.public_id())
+            .join(".history-restore");
+        assert_eq!(std::fs::read_dir(staging).unwrap().count(), 0);
+    }
+    assert_eq!(import(&[]).unwrap(), vec![(peer.clone(), 2_500, false)]);
+}
