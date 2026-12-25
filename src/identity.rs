@@ -201,19 +201,7 @@ impl Identity {
             }
             file.sync_all()?;
             crate::fsutil::rename_durable(temporary, origin_path)?;
-            for peer_id in crate::history::History::known_peer_ids(self)? {
-                let (messages, recovered_partial) =
-                    crate::history::History::read_for_identity_copy(self, &peer_id)?;
-                if recovered_partial {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "source history has an incomplete record",
-                    ));
-                }
-                let (mut history, _, _) = crate::history::History::open(replacement, &peer_id)?;
-                history.replace(&messages)?;
-                crate::history::copy_linked_keys_to(self, replacement, &peer_id)?;
-            }
+            crate::history::History::copy_to_new_identity(self, replacement)?;
 
             let source_contacts = crate::contacts::list_known(
                 &crate::history::data_directory()?
@@ -222,9 +210,11 @@ impl Identity {
                 self,
             )?;
             let contact_directory = destination.join("verified-contacts");
-            for contact in &source_contacts {
-                crate::contacts::save(&contact_directory, replacement, contact)?;
-            }
+            crate::contacts::save_to_new_directory(
+                &contact_directory,
+                replacement,
+                &source_contacts,
+            )?;
             Ok(())
         })();
 

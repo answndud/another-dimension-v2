@@ -4216,6 +4216,611 @@ fn manual_anchor_cost_per_append_and_per_conversation_count() {
 }
 
 #[test]
+fn chat_page_after_an_append_decrypts_only_the_new_records() {
+    let _data = IsolatedData::new();
+    let (identity, _) = Identity::create().unwrap();
+    let peer = "8c".repeat(32);
+    let (mut history, _, _) = History::open(&identity, &peer).unwrap();
+    for index in 0..300 {
+        history.append(&message(index, "old")).unwrap();
+    }
+    let mut state = None;
+    // Returns the message times and how many records producing them decrypted.
+    let mut page = |cursor: usize, count: usize, epoch: u64| {
+        super::TEST_DECRYPTED_RECORDS.with(|decrypted| decrypted.set(0));
+        let result = crate::chat_worker::read_chat_history_page(
+            &mut state, &identity, &peer, epoch, cursor, count, 256,
+        );
+        let times = result.map(|page| page.iter().map(|item| item.unix_time).collect::<Vec<_>>());
+        (
+            times,
+            super::TEST_DECRYPTED_RECORDS.with(|count| count.get()),
+        )
+    };
+    let (times, decrypted) = page(0, 300, 1);
+    assert_eq!((times.unwrap().len(), decrypted), (256, 256));
+    let (times, decrypted) = page(256, 300, 1);
+    assert_eq!((times.unwrap().len(), decrypted), (44, 44));
+
+    // Appended through another handle, twice.
+    let (mut other, _, _) = History::open(&identity, &peer).unwrap();
+    other.append(&message(300, "new")).unwrap();
+    let (times, decrypted) = page(300, 301, 1);
+    assert_eq!((times.unwrap(), decrypted), (vec![300], 1));
+    other.append(&message(301, "new")).unwrap();
+    other.append(&message(302, "new")).unwrap();
+    let (times, decrypted) = page(301, 303, 1);
+    assert_eq!((times.unwrap(), decrypted), (vec![301, 302], 2));
+
+    // A cursor going backwards starts from the checkpoint before it, and an epoch
+    // change starts over.
+    let (times, decrypted) = page(302, 303, 1);
+    assert_eq!((times.unwrap(), decrypted), (vec![302], 303 - 256));
+    let (times, decrypted) = page(303, 303, 2);
+    assert_eq!((times.unwrap().len(), decrypted), (0, 303));
+
+    // A partial trailing record fails the request; once it is gone the whole log is
+    // authenticated again.
+    let length = std::fs::metadata(&other.path).unwrap().len();
+    let mut file = OpenOptions::new().append(true).open(&other.path).unwrap();
+    file.write_all(&[0, 0]).unwrap();
+    assert!(page(303, 304, 2).0.is_err());
+    file.set_len(length).unwrap();
+    other.append(&message(303, "new")).unwrap();
+    let (times, decrypted) = page(303, 304, 2);
+    assert_eq!((times.unwrap(), decrypted), (vec![303], 304));
+
+    // A new generation is never resumed into: a longer replacement (as written by a
+    // merge restore) is read from its start.
+    let merged = (0..400)
+        .map(|index| message(1_000 + index, "merged"))
+        .collect::<Vec<_>>();
+    other.replace(&merged).unwrap();
+    let (times, decrypted) = page(304, 400, 2);
+    assert_eq!(times.unwrap(), (1_304..1_400).collect::<Vec<_>>());
+    assert_eq!(decrypted, 400);
+
+    // A deleted history yields nothing from the old file.
+    other.replace(&[]).unwrap();
+    let (times, decrypted) = page(400, 401, 2);
+    assert_eq!((times.unwrap().len(), decrypted), (0, 0));
+}
+
+#[test]
+fn history_reader_resumes_only_within_the_same_authenticated_log() {
+    let _data = IsolatedData::new();
+    let (identity, _) = Identity::create().unwrap();
+    let peer = "8d".repeat(32);
+    let (mut history, _, _) = History::open(&identity, &peer).unwrap();
+    history.append(&message(0, "first")).unwrap();
+    history.append(&message(1, "second")).unwrap();
+    let open = || History::reader_for_identity_copy(&identity, &peer).unwrap();
+    let mut previous = open();
+    while previous.next_record().unwrap().is_some() {}
+    assert!(!open().resume_after(&previous, 1));
+    history.append(&message(2, "third")).unwrap();
+    let mut resumed = open();
+    assert!(resumed.resume_after(&previous, 2));
+    assert_eq!(resumed.next_record().unwrap().unwrap().unix_time, 2);
+
+    // The same records in the wrong order do not authenticate after a resume.
+    let bytes = std::fs::read(&history.path).unwrap();
+    let third = bytes[previous.valid_end() as usize..].to_vec();
+    let mut file = OpenOptions::new().append(true).open(&history.path).unwrap();
+    file.write_all(&third).unwrap();
+    let mut previous = resumed;
+    assert!(previous.next_record().unwrap().is_none());
+    let mut resumed = open();
+    assert!(resumed.resume_after(&previous, 3));
+    assert!(resumed.next_record().is_err());
+
+    // A log shorter than the previous position, and a truncated reader, are refused.
+    file.set_len(previous.valid_end() - 1).unwrap();
+    let mut shorter = open();
+    assert!(!shorter.resume_after(&previous, 3));
+    while shorter.next_record().is_ok() {}
+    assert!(shorter.was_truncated());
+    assert!(!open().resume_after(&shorter, 2));
+}
+
+#[test]
+fn chat_pages_start_at_the_checkpoint_left_by_the_connect_scan() {
+    let _data = IsolatedData::new();
+    let (identity, _) = Identity::create().unwrap();
+    let peer = "8e".repeat(32);
+    let (mut history, _, _) = History::open(&identity, &peer).unwrap();
+    let messages = (0..1_100)
+        .map(|index| message(index, "old"))
+        .collect::<Vec<_>>();
+    history.replace(&messages).unwrap();
+    let (_, count, _, reader) = History::open_for_chat_with_reader(&identity, &peer).unwrap();
+    let mut state = Some(crate::chat_worker::MessagePageReader {
+        peer_id: peer.clone(),
+        epoch: 0,
+        next_index: count,
+        reader: reader.unwrap(),
+    });
+    // The newest page, then older ones: each costs at most one interval more than itself.
+    for cursor in [844, 588, 332, 76, 844] {
+        super::TEST_DECRYPTED_RECORDS.with(|decrypted| decrypted.set(0));
+        let page = crate::chat_worker::read_chat_history_page(
+            &mut state, &identity, &peer, 0, cursor, count, 256,
+        )
+        .unwrap();
+        assert_eq!(
+            page.iter().map(|item| item.unix_time).collect::<Vec<_>>(),
+            (cursor as u64..cursor as u64 + 256).collect::<Vec<_>>()
+        );
+        let decrypted = super::TEST_DECRYPTED_RECORDS.with(|count| count.get());
+        assert_eq!(decrypted, 256 + cursor as u64 % 256, "cursor {cursor}");
+    }
+
+    // A checkpoint that points at another record fails instead of returning it, and
+    // is forgotten.
+    let page = state.as_mut().unwrap();
+    page.reader.checkpoints[0] = page.reader.checkpoints[1];
+    assert!(crate::chat_worker::read_chat_history_page(
+        &mut state, &identity, &peer, 0, 300, count, 256
+    )
+    .is_err());
+    assert!(state.is_none());
+    let page = crate::chat_worker::read_chat_history_page(
+        &mut state, &identity, &peer, 0, 300, count, 256,
+    )
+    .unwrap();
+    assert_eq!(page[0].unix_time, 300);
+}
+
+fn listed_count_and_cost(identity: &Identity, cache: &super::ListCache) -> (usize, u64) {
+    super::TEST_DECRYPTED_RECORDS.with(|count| count.set(0));
+    let listed = History::list_with(identity, cache).unwrap();
+    (
+        listed[0].message_count,
+        super::TEST_DECRYPTED_RECORDS.with(|count| count.get()),
+    )
+}
+
+#[test]
+fn listing_again_reads_only_records_it_has_not_authenticated() {
+    let _data = IsolatedData::new();
+    let (identity, _) = Identity::create().unwrap();
+    let peer = "ab".repeat(32);
+    append_messages(&identity, &peer, 20);
+    let cache = super::ListCache::default();
+
+    assert_eq!(listed_count_and_cost(&identity, &cache), (20, 20));
+    assert_eq!(listed_count_and_cost(&identity, &cache), (20, 0));
+
+    let (mut history, _, _) = History::open_for_chat(&identity, &peer).unwrap();
+    // Opening the chat may touch the file's change time, which costs one full read.
+    listed_count_and_cost(&identity, &cache);
+    history.append(&message(5_000, "new")).unwrap();
+    assert_eq!(listed_count_and_cost(&identity, &cache), (21, 1));
+    assert_eq!(
+        History::list_with(&identity, &cache).unwrap()[0].last_message,
+        Some(5_000)
+    );
+
+    // A rewrite starts a new generation, so everything is read again.
+    History::delete_time_range(&identity, &peer, 5_000, 5_000).unwrap();
+    assert_eq!(listed_count_and_cost(&identity, &cache), (20, 20));
+}
+
+#[cfg(unix)]
+#[test]
+fn listing_rejects_a_changed_log_even_with_its_modification_time_put_back() {
+    let _data = IsolatedData::new();
+    let (identity, _) = Identity::create().unwrap();
+    let peer = "ab".repeat(32);
+    append_messages(&identity, &peer, 3);
+    let cache = super::ListCache::default();
+    assert_eq!(listed_count_and_cost(&identity, &cache), (3, 3));
+
+    let path = conversation_path(&identity, &peer);
+    let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+    let mut bytes = std::fs::read(&path).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    // Let the file system clock move on, however coarse it is.
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    std::fs::write(&path, &bytes).unwrap();
+    let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    file.set_modified(modified).unwrap();
+
+    // The error is not remembered either.
+    for _ in 0..2 {
+        assert!(History::list_with(&identity, &cache).is_err());
+    }
+    *bytes.last_mut().unwrap() ^= 1;
+    std::fs::write(&path, &bytes).unwrap();
+    assert_eq!(listed_count_and_cost(&identity, &cache), (3, 3));
+}
+
+#[test]
+fn listing_a_log_that_was_cut_or_left_partial_matches_a_full_read() {
+    let _data = IsolatedData::new();
+    let (identity, _) = Identity::create().unwrap();
+    let peer = "ab".repeat(32);
+    append_messages(&identity, &peer, 5);
+    let cache = super::ListCache::default();
+    assert_eq!(listed_count_and_cost(&identity, &cache), (5, 5));
+    let path = conversation_path(&identity, &peer);
+    let whole = std::fs::read(&path).unwrap();
+    let (_, records) = records_of(&whole);
+
+    // A partial tail is an error, as it is without a remembered listing.
+    std::fs::write(&path, [&whole[..], &[0, 0]].concat()).unwrap();
+    assert!(History::list_with(&identity, &cache).is_err());
+
+    // Cut to two records, then appended to until longer than before, in the same file.
+    std::fs::write(&path, &whole[..records[2].start]).unwrap();
+    let (mut history, _, _) = History::open_for_chat(&identity, &peer).unwrap();
+    history
+        .append(&message(9_000, &"long ".repeat(200)))
+        .unwrap();
+    assert!(std::fs::metadata(&path).unwrap().len() > whole.len() as u64);
+    assert_eq!(listed_count_and_cost(&identity, &cache).0, 3);
+}
+
+#[test]
+fn a_dropped_identity_leaves_no_remembered_listing_behind() {
+    let before = super::list_cache();
+    super::forget_listed_conversations();
+    assert!(!std::sync::Arc::ptr_eq(&before, &super::list_cache()));
+}
+
+/// The bytes of an ADLOG1 or ADLOG2 log, which this program still reads.
+fn old_format_log(
+    identity: &Identity,
+    peer_id: &str,
+    format: super::LogFormat,
+    messages: &[StoredMessage],
+) -> Vec<u8> {
+    let key = identity.storage_key();
+    let identity_id = identity.public_id();
+    let mut bytes = match format {
+        super::LogFormat::V1 => super::LEGACY_MAGIC.to_vec(),
+        _ => super::PREVIOUS_MAGIC.to_vec(),
+    };
+    for (index, message) in messages.iter().enumerate() {
+        let mut plain = super::encode_history_plain(message).unwrap().to_vec();
+        if format == super::LogFormat::V1 {
+            plain.pop(); // ADLOG1 has no proof marker.
+        }
+        let nonce = super::random_nonce().unwrap();
+        let encrypted = ChaCha20Poly1305::new_from_slice(key.as_ref())
+            .unwrap()
+            .encrypt(
+                Nonce::from_slice(&nonce),
+                Payload {
+                    msg: &plain,
+                    aad: &super::associated_data(&identity_id, peer_id, index as u64, &format),
+                },
+            )
+            .unwrap();
+        bytes.extend_from_slice(&((nonce.len() + encrypted.len()) as u32).to_be_bytes());
+        bytes.extend_from_slice(&nonce);
+        bytes.extend_from_slice(&encrypted);
+    }
+    bytes
+}
+
+fn log_path(identity: &Identity, peer_id: &str) -> PathBuf {
+    let index_key = super::derive_index_key(&identity.storage_key());
+    super::data_directory()
+        .unwrap()
+        .join(identity.public_id())
+        .join(format!(
+            "{}.adlog",
+            super::opaque_conversation_name(&index_key, peer_id)
+        ))
+}
+
+fn known_contacts(identity: &Identity) -> Vec<([u8; 32], [u8; 32])> {
+    let directory = crate::contacts::directory_for(identity).unwrap();
+    crate::contacts::list_known(&directory, identity)
+        .unwrap()
+        .iter()
+        .map(|contact| (contact.peer_key, *contact.rendezvous_secret))
+        .collect()
+}
+
+#[test]
+fn identity_replacement_copies_everything_with_one_index_and_anchor_write() {
+    let _data = IsolatedData::new();
+    let (old, _) = Identity::create().unwrap();
+    let (replacement, _) = Identity::create().unwrap();
+    let peers: Vec<_> = (0..6)
+        .map(|_| Identity::create().unwrap().0.public_id())
+        .collect();
+    for (number, peer) in peers.iter().enumerate() {
+        let (mut history, _, _) = History::open(&old, peer).unwrap();
+        // The first conversation stays empty.
+        for time in 0..number as u64 * 3 {
+            let mut entry =
+                super::sign_message(&old, peer, time, format!("m{number}-{time}")).unwrap();
+            if time % 3 == 0 {
+                entry.proof = None;
+                entry.sender = MessageSender::Other;
+            }
+            history.append(&entry).unwrap();
+        }
+    }
+    // Conversations still in the older formats.
+    for (peer, format) in [
+        (&peers[4], super::LogFormat::V1),
+        (&peers[5], super::LogFormat::V2),
+    ] {
+        let entries = [message(1, "old one"), message(2, "old two")];
+        std::fs::write(
+            log_path(&old, peer),
+            old_format_log(&old, peer, format, &entries),
+        )
+        .unwrap();
+        // This program never anchored a log of an older format.
+        crate::anchor::store(
+            &old.storage_key(),
+            &old.public_id(),
+            log_path(&old, peer).parent().unwrap(),
+            peer,
+            None,
+        )
+        .unwrap();
+    }
+    let mut links = (HashSet::new(), HashSet::new());
+    links.1.insert("7b".repeat(32));
+    super::write_linked_keys(&old, &peers[1], &links).unwrap();
+    let contact_directory = crate::contacts::directory_for(&old).unwrap();
+    for (number, peer) in peers.iter().take(3).enumerate() {
+        crate::contacts::save(
+            &contact_directory,
+            &old,
+            &crate::contacts::VerifiedContact {
+                peer_key: super::decode_peer_id(peer).unwrap(),
+                rendezvous_secret: zeroize::Zeroizing::new([number as u8 + 1; 32]),
+            },
+        )
+        .unwrap();
+    }
+    let sources: Vec<_> = peers
+        .iter()
+        .map(|peer| std::fs::read(log_path(&old, peer)).unwrap())
+        .collect();
+
+    super::TEST_INDEX_WRITES.with(|count| count.set(0));
+    crate::anchor::TEST_WRITES.with(|count| count.set(0));
+    old.copy_local_data_to(&replacement).unwrap();
+    super::TEST_INDEX_WRITES.with(|count| assert_eq!(count.get(), 1));
+    crate::anchor::TEST_WRITES.with(|count| assert_eq!(count.get(), 1));
+
+    assert_eq!(History::known_peer_ids(&replacement).unwrap(), peers);
+    assert_eq!(known_contacts(&replacement), known_contacts(&old));
+    assert_eq!(known_contacts(&replacement).len(), 3);
+    let directory = super::data_directory()
+        .unwrap()
+        .join(replacement.public_id());
+    for (number, peer) in peers.iter().enumerate() {
+        assert_eq!(
+            std::fs::read(log_path(&old, peer)).unwrap(),
+            sources[number]
+        );
+        let expected = History::read_for_identity_copy(&old, peer).unwrap();
+        assert_eq!(
+            History::read_for_identity_copy(&replacement, peer).unwrap(),
+            expected
+        );
+        assert_eq!(
+            super::read_linked_keys(&replacement, peer).unwrap(),
+            super::read_linked_keys(&old, peer).unwrap()
+        );
+        assert_eq!(
+            super::linked_key_path(&replacement, peer).unwrap().exists(),
+            number == 1
+        );
+        let anchor = crate::anchor::load(
+            &replacement.storage_key(),
+            &replacement.public_id(),
+            &directory,
+            peer,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(anchor.records, expected.0.len() as u64);
+        let (mut history, count, recovered) = History::open_for_chat(&replacement, peer).unwrap();
+        assert_eq!((count, recovered), (expected.0.len(), false));
+        assert_eq!(history.acknowledge_integrity_warning(), None);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut pending = vec![directory];
+        while let Some(path) = pending.pop() {
+            let metadata = std::fs::metadata(&path).unwrap();
+            let expected = if metadata.is_dir() { 0o700 } else { 0o600 };
+            assert_eq!(metadata.permissions().mode() & 0o777, expected, "{path:?}");
+            if metadata.is_dir() {
+                for entry in std::fs::read_dir(&path).unwrap() {
+                    pending.push(entry.unwrap().path());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn failed_identity_replacement_leaves_the_source_usable_and_can_be_retried() {
+    let _data = IsolatedData::new();
+    let (old, _) = Identity::create().unwrap();
+    let peers = ["5a".repeat(32), "5b".repeat(32)];
+    for peer in &peers {
+        let (mut history, _, _) = History::open(&old, peer).unwrap();
+        history.append(&message(1, "kept")).unwrap();
+        history.append(&message(2, "also kept")).unwrap();
+    }
+    let path = log_path(&old, &peers[1]);
+    let complete = std::fs::read(&path).unwrap();
+
+    let fails = |expected: &str| {
+        let (replacement, _) = Identity::create().unwrap();
+        let error = old.copy_local_data_to(&replacement).unwrap_err();
+        assert!(error.to_string().contains(expected), "{error}");
+        assert!(!super::data_directory()
+            .unwrap()
+            .join(replacement.public_id())
+            .exists());
+    };
+    // The second conversation fails after the first was already copied.
+    let torn = &complete[..complete.len() - 3];
+    std::fs::write(&path, torn).unwrap();
+    fails("source history has an incomplete record");
+    assert_eq!(std::fs::read(&path).unwrap(), torn);
+    let mut tampered = complete.clone();
+    *tampered.last_mut().unwrap() ^= 1;
+    std::fs::write(&path, tampered).unwrap();
+    fails("history authentication failed");
+    std::fs::write(&path, &complete).unwrap();
+    super::TEST_FAILURES.with(|flags| flags.set(super::FAIL_INDEX_WRITE));
+    fails("injected history index write failure");
+    super::TEST_FAILURES.with(|flags| flags.set(0));
+
+    let (replacement, _) = Identity::create().unwrap();
+    old.copy_local_data_to(&replacement).unwrap();
+    for peer in &peers {
+        assert_eq!(
+            History::read_for_identity_copy(&replacement, peer).unwrap(),
+            History::read_for_identity_copy(&old, peer).unwrap()
+        );
+    }
+}
+
+/// Replaces `old` and returns the new identity.
+fn replaced(old: &Identity) -> Identity {
+    let (replacement, _) = Identity::create().unwrap();
+    old.copy_local_data_to(&replacement).unwrap();
+    replacement
+}
+
+/// Cuts the log of `peer` at a record boundary, so that only `keep` records are left.
+fn cut_log(identity: &Identity, peer: &str, keep: usize) {
+    let path = conversation_path(identity, peer);
+    let bytes = std::fs::read(&path).unwrap();
+    let (_, records) = records_of(&bytes);
+    let end = records.get(keep).map_or(bytes.len(), |next| next.start);
+    std::fs::write(&path, &bytes[..end]).unwrap();
+}
+
+#[test]
+fn a_cut_log_is_still_reported_after_the_identity_was_replaced() {
+    let _data = IsolatedData::new();
+    let (old, _) = Identity::create().unwrap();
+    let (cut, intact) = ("a1".repeat(32), "a2".repeat(32));
+    append_messages(&old, &cut, 5);
+    append_messages(&old, &intact, 3);
+    cut_log(&old, &cut, 3);
+    let recorded = Some(super::IntegrityWarning::Truncated {
+        recorded: 5,
+        found: 3,
+    });
+    // The finding survives any number of replacements, and an open that shows nothing.
+    let second = replaced(&replaced(&old));
+    drop(History::open(&second, &cut).unwrap());
+    assert_eq!(warning_on_open(&second, &cut), recorded);
+    assert_eq!(warning_on_open(&second, &cut), None, "reported once");
+    assert_eq!(warning_on_open(&second, &intact), None);
+    // The old identity stays as the recovery source, with its own evidence.
+    assert_eq!(warning_on_open(&old, &cut), recorded);
+}
+
+#[test]
+fn an_old_copy_of_a_log_is_still_reported_after_the_identity_was_replaced() {
+    let _data = IsolatedData::new();
+    let (old, _) = Identity::create().unwrap();
+    let peer = "a3".repeat(32);
+    append_messages(&old, &peer, 4);
+    let path = conversation_path(&old, &peer);
+    let before_delete = std::fs::read(&path).unwrap();
+    History::delete_time_range(&old, &peer, 0, 0).unwrap();
+    std::fs::write(&path, before_delete).unwrap();
+    // A log in an older format where this program had written the current one.
+    let older_format = "a8".repeat(32);
+    append_messages(&old, &older_format, 2);
+    let bytes = old_format_log(
+        &old,
+        &older_format,
+        super::LogFormat::V2,
+        &[message(1, "x")],
+    );
+    std::fs::write(conversation_path(&old, &older_format), bytes).unwrap();
+    let new = replaced(&replaced(&old));
+    assert_eq!(
+        warning_on_open(&new, &older_format),
+        Some(super::IntegrityWarning::UnknownGeneration)
+    );
+    assert_eq!(
+        warning_on_open(&new, &peer),
+        Some(super::IntegrityWarning::UnknownGeneration)
+    );
+    assert_eq!(warning_on_open(&new, &peer), None, "reported once");
+    // A log that is gone stops the replacement, as before, and its anchor is kept.
+    std::fs::remove_file(&path).unwrap();
+    let (failed, _) = Identity::create().unwrap();
+    let anchor = path.with_file_name("conversations.anchor");
+    let recorded = std::fs::read(&anchor).unwrap();
+    assert!(old.copy_local_data_to(&failed).is_err());
+    assert_eq!(std::fs::read(&anchor).unwrap(), recorded);
+}
+
+#[test]
+fn an_unreadable_anchor_does_not_stop_a_replacement_and_is_still_reported() {
+    let _data = IsolatedData::new();
+    let (old, _) = Identity::create().unwrap();
+    let peers = ["a4".repeat(32), "a5".repeat(32)];
+    for peer in &peers {
+        append_messages(&old, peer, 2);
+    }
+    let anchor = super::data_directory()
+        .unwrap()
+        .join(old.public_id())
+        .join("conversations.anchor");
+    std::fs::write(&anchor, b"damaged").unwrap();
+    let new = replaced(&replaced(&old));
+    for peer in &peers {
+        assert_eq!(
+            warning_on_open(&new, peer),
+            Some(super::IntegrityWarning::AnchorUnreadable)
+        );
+        assert_eq!(warning_on_open(&new, peer), None, "reported once");
+    }
+    assert_eq!(std::fs::read(&anchor).unwrap(), b"damaged");
+}
+
+#[test]
+fn logs_without_an_anchor_and_logs_ahead_of_it_replace_without_a_warning() {
+    let _data = IsolatedData::new();
+    let (old, _) = Identity::create().unwrap();
+    let (ahead, unanchored) = ("a6".repeat(32), "a7".repeat(32));
+    let directory = super::data_directory().unwrap().join(old.public_id());
+    append_messages(&old, &ahead, 2);
+    let anchor = std::fs::read(directory.join("conversations.anchor")).unwrap();
+    // As after a crash between a write and its anchor update: one log is ahead of the
+    // file, the other is not in it.
+    append_messages(&old, &ahead, 2);
+    append_messages(&old, &unanchored, 3);
+    std::fs::write(directory.join("conversations.anchor"), anchor).unwrap();
+    let new = replaced(&old);
+    assert_eq!(warning_on_open(&new, &ahead), None);
+    assert_eq!(warning_on_open(&new, &unanchored), None);
+    // Both are watched from now on.
+    cut_log(&new, &unanchored, 1);
+    assert_eq!(
+        warning_on_open(&new, &unanchored),
+        Some(super::IntegrityWarning::Truncated {
+            recorded: 3,
+            found: 1
+        })
+    );
+}
+
+#[test]
 fn signature_checks_on_several_threads_report_the_first_failure() {
     let items: Vec<usize> = (0..64).collect();
     let used = std::sync::Mutex::new(HashSet::new());
