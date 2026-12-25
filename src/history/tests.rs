@@ -4370,3 +4370,100 @@ fn chat_pages_start_at_the_checkpoint_left_by_the_connect_scan() {
     .unwrap();
     assert_eq!(page[0].unix_time, 300);
 }
+
+fn listed_count_and_cost(identity: &Identity, cache: &super::ListCache) -> (usize, u64) {
+    super::TEST_DECRYPTED_RECORDS.with(|count| count.set(0));
+    let listed = History::list_with(identity, cache).unwrap();
+    (
+        listed[0].message_count,
+        super::TEST_DECRYPTED_RECORDS.with(|count| count.get()),
+    )
+}
+
+#[test]
+fn listing_again_reads_only_records_it_has_not_authenticated() {
+    let _data = IsolatedData::new();
+    let (identity, _) = Identity::create().unwrap();
+    let peer = "ab".repeat(32);
+    append_messages(&identity, &peer, 20);
+    let cache = super::ListCache::default();
+
+    assert_eq!(listed_count_and_cost(&identity, &cache), (20, 20));
+    assert_eq!(listed_count_and_cost(&identity, &cache), (20, 0));
+
+    let (mut history, _, _) = History::open_for_chat(&identity, &peer).unwrap();
+    // Opening the chat may touch the file's change time, which costs one full read.
+    listed_count_and_cost(&identity, &cache);
+    history.append(&message(5_000, "new")).unwrap();
+    assert_eq!(listed_count_and_cost(&identity, &cache), (21, 1));
+    assert_eq!(
+        History::list_with(&identity, &cache).unwrap()[0].last_message,
+        Some(5_000)
+    );
+
+    // A rewrite starts a new generation, so everything is read again.
+    History::delete_time_range(&identity, &peer, 5_000, 5_000).unwrap();
+    assert_eq!(listed_count_and_cost(&identity, &cache), (20, 20));
+}
+
+#[cfg(unix)]
+#[test]
+fn listing_rejects_a_changed_log_even_with_its_modification_time_put_back() {
+    let _data = IsolatedData::new();
+    let (identity, _) = Identity::create().unwrap();
+    let peer = "ab".repeat(32);
+    append_messages(&identity, &peer, 3);
+    let cache = super::ListCache::default();
+    assert_eq!(listed_count_and_cost(&identity, &cache), (3, 3));
+
+    let path = conversation_path(&identity, &peer);
+    let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+    let mut bytes = std::fs::read(&path).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    // Let the file system clock move on, however coarse it is.
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    std::fs::write(&path, &bytes).unwrap();
+    let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    file.set_modified(modified).unwrap();
+
+    // The error is not remembered either.
+    for _ in 0..2 {
+        assert!(History::list_with(&identity, &cache).is_err());
+    }
+    *bytes.last_mut().unwrap() ^= 1;
+    std::fs::write(&path, &bytes).unwrap();
+    assert_eq!(listed_count_and_cost(&identity, &cache), (3, 3));
+}
+
+#[test]
+fn listing_a_log_that_was_cut_or_left_partial_matches_a_full_read() {
+    let _data = IsolatedData::new();
+    let (identity, _) = Identity::create().unwrap();
+    let peer = "ab".repeat(32);
+    append_messages(&identity, &peer, 5);
+    let cache = super::ListCache::default();
+    assert_eq!(listed_count_and_cost(&identity, &cache), (5, 5));
+    let path = conversation_path(&identity, &peer);
+    let whole = std::fs::read(&path).unwrap();
+    let (_, records) = records_of(&whole);
+
+    // A partial tail is an error, as it is without a remembered listing.
+    std::fs::write(&path, [&whole[..], &[0, 0]].concat()).unwrap();
+    assert!(History::list_with(&identity, &cache).is_err());
+
+    // Cut to two records, then appended to until longer than before, in the same file.
+    std::fs::write(&path, &whole[..records[2].start]).unwrap();
+    let (mut history, _, _) = History::open_for_chat(&identity, &peer).unwrap();
+    history
+        .append(&message(9_000, &"long ".repeat(200)))
+        .unwrap();
+    assert!(std::fs::metadata(&path).unwrap().len() > whole.len() as u64);
+    assert_eq!(listed_count_and_cost(&identity, &cache).0, 3);
+}
+
+#[test]
+fn a_dropped_identity_leaves_no_remembered_listing_behind() {
+    let before = super::list_cache();
+    super::forget_listed_conversations();
+    assert!(!std::sync::Arc::ptr_eq(&before, &super::list_cache()));
+}

@@ -227,6 +227,17 @@ impl HistoryReader {
         true
     }
 
+    /// Continue from a position already known: record `index` starts at `offset`.
+    pub(crate) fn resume_at(&mut self, offset: u64, index: u64) -> io::Result<()> {
+        if offset < self.format.header_len() || offset > self.end {
+            return Err(invalid_data("invalid append refresh offset"));
+        }
+        self.file.seek(SeekFrom::Start(offset))?;
+        self.index = index;
+        self.valid_end = offset;
+        Ok(())
+    }
+
     pub(crate) fn valid_end(&self) -> u64 {
         self.valid_end
     }
@@ -339,12 +350,7 @@ pub(crate) fn open_history_reader_from(
     index: u64,
 ) -> io::Result<HistoryReader> {
     let mut reader = open_history_reader(path, key, identity_id, peer_id)?;
-    if offset < reader.format.header_len() || offset > reader.end {
-        return Err(invalid_data("invalid append refresh offset"));
-    }
-    reader.file.seek(SeekFrom::Start(offset))?;
-    reader.index = index;
-    reader.valid_end = offset;
+    reader.resume_at(offset, index)?;
     Ok(reader)
 }
 
@@ -804,6 +810,15 @@ impl History {
         identity: &Identity,
         peer_id: &str,
     ) -> io::Result<HistoryReader> {
+        Self::locked_reader(identity, peer_id, |_| Ok(())).map(|(reader, ())| reader)
+    }
+
+    /// Open a reader and let `inspect` look at its file before the locks are released.
+    pub(crate) fn locked_reader<T>(
+        identity: &Identity,
+        peer_id: &str,
+        inspect: impl FnOnce(&HistoryReader) -> io::Result<T>,
+    ) -> io::Result<(HistoryReader, T)> {
         validate_peer_id(peer_id)?;
         let identity_id = identity.public_id();
         let peer_id = peer_id.to_ascii_lowercase();
@@ -817,7 +832,8 @@ impl History {
             .lock()
             .map_err(|_| io::Error::other("conversation lock unavailable"))?;
         let file_lock = acquire_conversation_file_lock(identity, &peer_id)?;
-        let result = open_history_reader(path, key, identity_id, peer_id);
+        let result = open_history_reader(path, key, identity_id, peer_id)
+            .and_then(|reader| inspect(&reader).map(|seen| (reader, seen)));
         unlock_conversation_file(file_lock);
         result
     }

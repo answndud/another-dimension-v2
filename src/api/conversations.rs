@@ -10,8 +10,11 @@ pub(crate) fn history_list(
     let Some(identity) = state.identity.as_ref().cloned() else {
         return reject(stream, IDENTITY_REQUIRED);
     };
+    // Taken before the state lock is released, so that a logout during the listing also
+    // drops what this listing remembers.
+    let cache = history::list_cache();
     drop(state);
-    let summaries = match history::History::list(&identity) {
+    let summaries = match history::History::list_with(&identity, &cache) {
         Ok(summaries) => summaries,
         Err(_) => return reject(stream, "500 Internal Server Error"),
     };
