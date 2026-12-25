@@ -35,6 +35,12 @@ const NO_GENERATION: [u8; GENERATION_BYTES] = [0; GENERATION_BYTES];
 
 static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
+// How often this thread rewrote an anchor file, for tests that bound the work done.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_WRITES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// What was last recorded about one conversation log.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Anchor {
@@ -150,6 +156,8 @@ fn write_all(
     directory: &Path,
     entries: &Entries,
 ) -> io::Result<()> {
+    #[cfg(test)]
+    TEST_WRITES.with(|count| count.set(count.get() + 1));
     let count = u32::try_from(entries.len())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "too many anchors"))?;
     let mut payload = Zeroizing::new(Vec::with_capacity(4 + entries.len() * ENTRY_BYTES));
@@ -196,6 +204,24 @@ fn write_all(
     crate::fsutil::rename_durable(&temporary, directory.join(FILE_NAME)).inspect_err(|_| {
         let _ = std::fs::remove_file(&temporary);
     })
+}
+
+/// Records every conversation of a directory that has no anchor file yet, in one write.
+pub(crate) fn store_new(
+    storage_key: &[u8; 32],
+    identity_id: &str,
+    directory: &Path,
+    anchors: &[(&str, Anchor)],
+) -> io::Result<()> {
+    let entries = anchors
+        .iter()
+        .map(|(peer_id, anchor)| Ok((peer_bytes(peer_id)?, *anchor)))
+        .collect::<io::Result<Entries>>()?;
+    let _guard = LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .map_err(|_| io::Error::other("history anchor unavailable"))?;
+    write_all(storage_key, identity_id, directory, &entries)
 }
 
 /// The recorded state of one conversation, if any.

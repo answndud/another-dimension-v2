@@ -202,6 +202,8 @@ pub(crate) fn write_index(
     if test_failure(FAIL_INDEX_WRITE) {
         return Err(io::Error::other("injected history index write failure"));
     }
+    #[cfg(test)]
+    TEST_INDEX_WRITES.with(|count| count.set(count.get() + 1));
     let count = u32::try_from(peers.len())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "too many conversations"))?;
     let mut payload = Vec::with_capacity(4 + peers.len() * 32);
