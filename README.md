@@ -19,7 +19,7 @@ Apple Silicon Mac에서 실행하는 로컬 1:1 텍스트 채팅 앱입니다. R
 - **서명된 메시지와 복원 동의** ([src/history/](src/history/)): 새 메시지는 Ed25519 서명을 가지며, 상대 기록 복원은 전송 동의와 최종 병합 동의를 각각 거칩니다.
 - **Tor 모드의 우회 금지** ([src/relay.rs](src/relay.rs)): 모든 relay 연결이 지정한 SOCKS 프록시를 통하고 호스트 이름 해석도 프록시가 처리하며, 프록시가 실패해도 직접 연결로 전환하지 않습니다. 프록시 주소는 루프백만 허용합니다.
 - **입력 크기 상한**: HTTP 헤더·본문, 핸드셰이크 메시지, 프레임, relay 이벤트에 상한이 있고 할당 전에 검사합니다.
-- **작은 `unsafe` 범위**: `unsafe`는 파일 잠금(`flock`)과 `geteuid` 호출 7곳뿐이며 모두 [src/history/](src/history/) 아래에 있습니다(테스트 전용 `umask` 2곳은 `src/fsutil.rs`). 프런트엔드에는 `innerHTML`과 `eval`이 없습니다.
+- **작은 `unsafe` 범위**: `unsafe`는 libc 호출 8곳뿐입니다. 파일 잠금(`flock`)과 `geteuid` 7곳은 [src/history/](src/history/) 아래에, relay 소켓을 함께 기다리는 `poll` 1곳은 [src/relay.rs](src/relay.rs)에 있습니다(테스트 전용 `umask`·`mkfifo` 호출은 `src/fsutil.rs`). 프런트엔드에는 `innerHTML`과 `eval`이 없습니다.
 - **재현 가능한 의존성**: 모든 의존성을 정확한 버전으로 고정하고 `Cargo.lock`을 커밋하며, CI에서 `cargo audit`을 실행합니다.
 
 한계도 공개합니다. 알려진 약점 목록은 [SECURITY.md](SECURITY.md#known-weaknesses)에 있고, 고친 문제는 [docs/security-fixes.md](docs/security-fixes.md)에 기록합니다.

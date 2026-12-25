@@ -121,6 +121,10 @@ pub(crate) fn history_file_version(file: &File) -> io::Result<HistoryFileVersion
     })
 }
 
+/// How many records apart a reader remembers byte offsets while it authenticates a
+/// log: 8 bytes per 256 records, so about 31 KiB for a million messages.
+pub(crate) const CHECKPOINT_INTERVAL: u64 = 256;
+
 /// Sequential, non-repairing view of a history file. The captured file length
 /// prevents later appends from extending the offered snapshot; an atomic
 /// replacement leaves this reader on the original inode.
@@ -134,6 +138,9 @@ pub(crate) struct HistoryReader {
     pub(crate) valid_end: u64,
     pub(crate) truncated: bool,
     pub(crate) format: LogFormat,
+    /// Entry `k` is the offset of record `(k + 1) * CHECKPOINT_INTERVAL`, noted after
+    /// every record before it was authenticated. Held in memory only.
+    pub(crate) checkpoints: Vec<u64>,
 }
 
 impl HistoryReader {
@@ -163,6 +170,7 @@ impl HistoryReader {
             format: LogFormat::V3 {
                 generation: [0; GENERATION_BYTES],
             },
+            checkpoints: Vec::new(),
         }
     }
 
@@ -172,6 +180,61 @@ impl HistoryReader {
         self.index = 0;
         self.valid_end = header_len;
         self.truncated = false;
+        Ok(())
+    }
+
+    /// Moves this freshly opened reader as close to record `target` as `previous` has
+    /// been, so that records already authenticated are not decrypted again: to where
+    /// `previous` stopped, or to one of its checkpoints, never past `target`. That is
+    /// only sound within one V3 generation, whose complete records are never rewritten
+    /// by appends. Returns `false`, leaving this reader at the start, if there is no
+    /// such point. Later records are still authenticated against their index and the
+    /// generation, so a wrong offset fails instead of returning other records.
+    pub(crate) fn resume_after(&mut self, previous: &HistoryReader, target: u64) -> bool {
+        let same_generation = matches!(
+            (&self.format, &previous.format),
+            (LogFormat::V3 { generation: new }, LogFormat::V3 { generation: old }) if new == old
+        );
+        if !same_generation
+            || self.identity_id != previous.identity_id
+            || self.peer_id != previous.peer_id
+        {
+            return false;
+        }
+        self.checkpoints.clone_from(&previous.checkpoints);
+        let reachable = self
+            .checkpoints
+            .partition_point(|&offset| offset <= self.end);
+        let usable = reachable.min((target / CHECKPOINT_INTERVAL) as usize);
+        let mut point = usable
+            .checked_sub(1)
+            .map(|last| (usable as u64 * CHECKPOINT_INTERVAL, self.checkpoints[last]));
+        if !previous.truncated
+            && previous.index <= target
+            && previous.valid_end <= self.end
+            && point.is_none_or(|(index, _)| index < previous.index)
+        {
+            point = Some((previous.index, previous.valid_end));
+        }
+        let Some((index, offset)) = point else {
+            return false;
+        };
+        if self.file.seek(SeekFrom::Start(offset)).is_err() {
+            return false;
+        }
+        self.index = index;
+        self.valid_end = offset;
+        true
+    }
+
+    /// Continue from a position already known: record `index` starts at `offset`.
+    pub(crate) fn resume_at(&mut self, offset: u64, index: u64) -> io::Result<()> {
+        if offset < self.format.header_len() || offset > self.end {
+            return Err(invalid_data("invalid append refresh offset"));
+        }
+        self.file.seek(SeekFrom::Start(offset))?;
+        self.index = index;
+        self.valid_end = offset;
         Ok(())
     }
 
@@ -234,6 +297,9 @@ impl HistoryReader {
             .checked_add(1)
             .ok_or_else(|| invalid_data("history record index overflow"))?;
         self.valid_end = self.file.stream_position()?;
+        if self.index == (self.checkpoints.len() as u64 + 1) * CHECKPOINT_INTERVAL {
+            self.checkpoints.push(self.valid_end);
+        }
         Ok(Some(message))
     }
 }
@@ -271,6 +337,7 @@ pub(crate) fn history_reader_from_file(
         valid_end: format.header_len(),
         truncated: false,
         format,
+        checkpoints: Vec::new(),
     })
 }
 
@@ -283,12 +350,7 @@ pub(crate) fn open_history_reader_from(
     index: u64,
 ) -> io::Result<HistoryReader> {
     let mut reader = open_history_reader(path, key, identity_id, peer_id)?;
-    if offset < reader.format.header_len() || offset > reader.end {
-        return Err(invalid_data("invalid append refresh offset"));
-    }
-    reader.file.seek(SeekFrom::Start(offset))?;
-    reader.index = index;
-    reader.valid_end = offset;
+    reader.resume_at(offset, index)?;
     Ok(reader)
 }
 
@@ -662,6 +724,17 @@ impl History {
         identity: &Identity,
         peer_id: &str,
     ) -> io::Result<(Self, usize, bool)> {
+        Self::open_for_chat_with_reader(identity, peer_id)
+            .map(|(history, count, recovered, _)| (history, count, recovered))
+    }
+
+    /// Like `open_for_chat`, and also hands back the reader that authenticated the
+    /// whole log, so that the first pages need no second scan. There is none if a
+    /// partial record had to be cut off.
+    pub(crate) fn open_for_chat_with_reader(
+        identity: &Identity,
+        peer_id: &str,
+    ) -> io::Result<(Self, usize, bool, Option<HistoryReader>)> {
         validate_peer_id(peer_id)?;
         let identity_id = identity.public_id();
         let peer_id = peer_id.to_ascii_lowercase();
@@ -709,6 +782,7 @@ impl History {
         )?;
         let format = reader.format;
         let mut count = 0usize;
+        let mut scanned = None;
         loop {
             match reader.next_record() {
                 Ok(Some(_)) => {
@@ -716,7 +790,10 @@ impl History {
                         .checked_add(1)
                         .ok_or_else(|| invalid_data("history record count overflow"))?;
                 }
-                Ok(None) => break,
+                Ok(None) => {
+                    scanned = Some(reader);
+                    break;
+                }
                 Err(error) if reader.was_truncated() => {
                     let valid_end = reader.valid_end();
                     drop(reader);
@@ -753,13 +830,22 @@ impl History {
         history.check_anchor();
         unlock_conversation_file(file_lock);
         drop(operation_guard);
-        Ok((history, count, recovered_partial))
+        Ok((history, count, recovered_partial, scanned))
     }
 
     pub(crate) fn reader_for_identity_copy(
         identity: &Identity,
         peer_id: &str,
     ) -> io::Result<HistoryReader> {
+        Self::locked_reader(identity, peer_id, |_| Ok(())).map(|(reader, ())| reader)
+    }
+
+    /// Open a reader and let `inspect` look at its file before the locks are released.
+    pub(crate) fn locked_reader<T>(
+        identity: &Identity,
+        peer_id: &str,
+        inspect: impl FnOnce(&HistoryReader) -> io::Result<T>,
+    ) -> io::Result<(HistoryReader, T)> {
         validate_peer_id(peer_id)?;
         let identity_id = identity.public_id();
         let peer_id = peer_id.to_ascii_lowercase();
@@ -773,7 +859,8 @@ impl History {
             .lock()
             .map_err(|_| io::Error::other("conversation lock unavailable"))?;
         let file_lock = acquire_conversation_file_lock(identity, &peer_id)?;
-        let result = open_history_reader(path, key, identity_id, peer_id);
+        let result = open_history_reader(path, key, identity_id, peer_id)
+            .and_then(|reader| inspect(&reader).map(|seen| (reader, seen)));
         unlock_conversation_file(file_lock);
         result
     }

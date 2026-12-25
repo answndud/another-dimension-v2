@@ -19,6 +19,8 @@ use std::collections::BTreeSet;
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -53,6 +55,8 @@ const READY_ACK_PREFIX: &[u8] = b"\0AD2-READY-ACK-1:";
 /// longest), and all fit in the smallest padded chat frame, which is used as the limit.
 const MAX_BOOTSTRAP_FRAME: usize = crate::channel::SMALLEST_PADDED_FRAME;
 const MAX_RELAY_MESSAGE: usize = 20 * 1024;
+/// Frames kept while a person compares the code. The protocol sends one.
+const MAX_STASHED_FRAMES: usize = 64;
 const READ_TIMEOUT: Duration = Duration::from_millis(250);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -248,6 +252,15 @@ pub enum RelayUpdate {
 trait RelayIo: Send {
     fn send_message(&mut self, message: Message) -> Result<(), RelayError>;
     fn read_message(&mut self) -> Result<Option<Message>, RelayError>;
+    /// Reads a message only if one can be had without waiting.
+    fn try_read(&mut self) -> Result<Option<Message>, RelayError> {
+        self.read_message()
+    }
+    /// The socket and the `poll(2)` events that let `try_read` make progress, or `None`
+    /// if `try_read` does its own waiting.
+    fn poll_interest(&self) -> Option<(RawFd, libc::c_short)> {
+        None
+    }
 }
 
 struct WebSocketIo(WebSocket<MaybeTlsStream<TcpStream>>);
@@ -263,13 +276,110 @@ impl RelayIo for WebSocketIo {
             Err(tungstenite::Error::Io(error))
                 if matches!(
                     error.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
                 ) =>
             {
                 Ok(None)
             }
             Err(error) => Err(error.into()),
         }
+    }
+
+    /// Both TLS and WebSocket keep a partly received record or frame, so a read that
+    /// stops for lack of data resumes on a later call. Bytes they have already buffered
+    /// are returned before the socket is touched, so `None` means only the socket can
+    /// bring more.
+    fn try_read(&mut self) -> Result<Option<Message>, RelayError> {
+        self.tcp().set_nonblocking(true)?;
+        let result = self.read_message();
+        // Writes rely on a blocking socket and its write timeout.
+        self.tcp().set_nonblocking(false)?;
+        result
+    }
+
+    fn poll_interest(&self) -> Option<(RawFd, libc::c_short)> {
+        // While TLS output is stuck, rustls writes before it reads, so waiting for input
+        // that it will not take would spin.
+        let blocked_on_write = matches!(
+            self.0.get_ref(),
+            MaybeTlsStream::Rustls(stream) if stream.conn.wants_write()
+        );
+        let events = if blocked_on_write {
+            libc::POLLOUT
+        } else {
+            libc::POLLIN
+        };
+        Some((self.tcp().as_raw_fd(), events))
+    }
+}
+
+impl WebSocketIo {
+    fn tcp(&self) -> &TcpStream {
+        match self.0.get_ref() {
+            MaybeTlsStream::Rustls(stream) => &stream.sock,
+            MaybeTlsStream::Plain(stream) => stream,
+            _ => unreachable!("only rustls streams are opened"),
+        }
+    }
+}
+
+/// Lets another thread end a wait on the relay sockets, so that a command is not left
+/// until the read timeout.
+pub(crate) struct Waker(UnixStream);
+
+/// The waiting side of a [`Waker`].
+pub(crate) struct WakeReceiver(UnixStream);
+
+pub(crate) fn wake_pair() -> io::Result<(Waker, WakeReceiver)> {
+    let (sender, receiver) = UnixStream::pair()?;
+    sender.set_nonblocking(true)?;
+    receiver.set_nonblocking(true)?;
+    Ok((Waker(sender), WakeReceiver(receiver)))
+}
+
+impl Waker {
+    /// Call after the work has been queued, so that the woken thread finds it.
+    pub(crate) fn wake(&self) {
+        // A full buffer already means a wake-up is pending, and a closed one that nobody
+        // is waiting.
+        let _ = (&self.0).write(&[1]);
+    }
+}
+
+impl WakeReceiver {
+    fn drain(&self) {
+        let mut sink = [0; 64];
+        while matches!((&self.0).read(&mut sink), Ok(count) if count > 0) {}
+    }
+}
+
+/// Waits until a link can make progress, a wake-up arrives, or `timeout` passes. A closed
+/// or failed socket counts as progress: the next read reports it. An interrupted wait just
+/// returns early, as every caller checks its own deadlines and calls again.
+fn wait_readable(relays: &[RelayLink], wake: Option<&WakeReceiver>, timeout: Duration) {
+    let mut fds: Vec<libc::pollfd> = relays
+        .iter()
+        .filter_map(|relay| relay.io.poll_interest())
+        .chain(wake.map(|wake| (wake.0.as_raw_fd(), libc::POLLIN)))
+        .map(|(fd, events)| libc::pollfd {
+            fd,
+            events,
+            revents: 0,
+        })
+        .collect();
+    // SAFETY: `fds` is an exclusively borrowed array of exactly the length passed, and
+    // every descriptor in it is owned by `relays` or `wake`, which outlive the call.
+    unsafe {
+        libc::poll(
+            fds.as_mut_ptr(),
+            fds.len() as libc::nfds_t,
+            timeout.as_millis() as libc::c_int,
+        );
+    }
+    if let Some(wake) = wake {
+        wake.drain();
     }
 }
 
@@ -296,7 +406,7 @@ impl RelayLink {
         if let Some(message) = self.buffered.pop_front() {
             return Ok(Some(message));
         }
-        self.io.read_message()
+        self.io.try_read()
     }
 
     fn send_text(&mut self, text: &str) -> Result<(), RelayError> {
@@ -312,9 +422,29 @@ struct LinkRead {
     dropped: Vec<usize>,
 }
 
-/// Reads one message from the next link that has one, trying each link at most once and
-/// dropping a link whose read fails. `next_relay` keeps the round robin fair.
-fn read_next_message(relays: &mut Vec<RelayLink>, next_relay: &mut usize) -> LinkRead {
+/// Reads one message from the next link that has one. If none has, waits for all of them
+/// at once, so a quiet link does not delay the others, and then tries again.
+fn read_next_message(
+    relays: &mut Vec<RelayLink>,
+    next_relay: &mut usize,
+    wake: Option<&WakeReceiver>,
+) -> LinkRead {
+    let first = read_ready_message(relays, next_relay);
+    if first.message.is_some()
+        || !first.dropped.is_empty()
+        || relays
+            .iter()
+            .any(|relay| relay.io.poll_interest().is_none())
+    {
+        return first;
+    }
+    wait_readable(relays, wake, READ_TIMEOUT);
+    read_ready_message(relays, next_relay)
+}
+
+/// Tries each link at most once without waiting, dropping a link whose read fails.
+/// `next_relay` keeps the round robin fair.
+fn read_ready_message(relays: &mut Vec<RelayLink>, next_relay: &mut usize) -> LinkRead {
     let mut dropped = Vec::new();
     let mut attempts = relays.len();
     while attempts > 0 && !relays.is_empty() {
@@ -359,6 +489,8 @@ pub struct RelaySession {
     publish_unknown: VecDeque<String>,
     /// A loss report that follows messages that were just delivered.
     pending_gap_update: Option<RelayUpdate>,
+    /// Ends a wait in `poll` early. Only the chat worker has one.
+    wake: Option<WakeReceiver>,
 }
 
 impl RelaySession {
@@ -439,6 +571,7 @@ impl RelaySession {
             uncertain_publishes: BTreeSet::new(),
             publish_unknown: VecDeque::new(),
             pending_gap_update: None,
+            wake: None,
         })
     }
 
@@ -475,7 +608,8 @@ impl RelaySession {
         Ok(event_id)
     }
 
-    /// Reads one WebSocket message, returning `None` when the polling timeout expires.
+    /// Reads one WebSocket message, returning `None` when the polling timeout expires or
+    /// the session is woken.
     pub fn poll(&mut self) -> Result<Option<RelayUpdate>, RelayError> {
         if let Some(event_id) = self.publish_unknown.pop_front() {
             return Ok(Some(RelayUpdate::PublishUnknown { event_id }));
@@ -497,7 +631,7 @@ impl RelaySession {
         if self.relays.is_empty() {
             return Err(RelayError::Disconnected);
         }
-        let read = read_next_message(&mut self.relays, &mut self.next_relay);
+        let read = read_next_message(&mut self.relays, &mut self.next_relay, self.wake.as_ref());
         for id in read.dropped {
             self.remove_pending_relay(id);
         }
@@ -981,6 +1115,8 @@ pub struct RelayRendezvous {
     /// Frames that arrived while `keep_alive` was only servicing the connections, in
     /// arrival order. `receive_frame` hands them out before reading anything new.
     stashed: VecDeque<Vec<u8>>,
+    /// Ends a wait on the relays early. Handed on to the session.
+    wake: Option<WakeReceiver>,
 }
 
 impl RelayRendezvous {
@@ -1076,11 +1212,16 @@ impl RelayRendezvous {
             peer_wait: PEER_WAIT_TIMEOUT,
             confirmation_timeout: CONFIRMATION_TIMEOUT,
             stashed: VecDeque::new(),
+            wake: None,
         })
     }
 
     fn confirmation_wait(&self) -> Duration {
         self.confirmation_timeout
+    }
+
+    pub(crate) fn set_wake(&mut self, wake: WakeReceiver) {
+        self.wake = Some(wake);
     }
 
     pub fn set_cancellation_token(&mut self, token: Arc<AtomicBool>) {
@@ -1190,10 +1331,13 @@ impl RelayRendezvous {
     /// Services the relay connections while a person decides. Without reads, a relay's
     /// pings go unanswered and it can drop an idle connection long before the user has
     /// finished comparing the code. A frame that arrives meanwhile, such as the peer's
-    /// confirmation, is kept for `receive_frame` and not lost.
+    /// confirmation, is kept for `receive_frame` and not lost. Frames beyond the limit
+    /// are dropped, so that the holder of the invite key cannot fill memory meanwhile.
     pub fn keep_alive(&mut self) -> Result<(), RelayError> {
         if let Some(frame) = self.poll_frame()? {
-            if !(frame.starts_with(READY_REQUEST_PREFIX) || frame.starts_with(READY_ACK_PREFIX)) {
+            if self.stashed.len() < MAX_STASHED_FRAMES
+                && !(frame.starts_with(READY_REQUEST_PREFIX) || frame.starts_with(READY_ACK_PREFIX))
+            {
                 self.stashed.push_back(frame);
             }
         }
@@ -1214,7 +1358,9 @@ impl RelayRendezvous {
         let peer_frame =
             self.receive_frame_within("peer confirmation", self.confirmation_wait())?;
         let active = pending.receive_peer_confirmation(&peer_frame)?;
-        RelaySession::from_links(self.relays, SessionTransport::new(active))
+        let mut session = RelaySession::from_links(self.relays, SessionTransport::new(active))?;
+        session.wake = self.wake;
+        Ok(session)
     }
 
     /// Establish a fresh relationship secret after both users have confirmed.
@@ -1255,10 +1401,9 @@ impl RelayRendezvous {
                 self.publish_frame(&active.write_message(ACK)?)?;
             }
         }
-        Ok((
-            RelaySession::from_links(self.relays, SessionTransport::new(active))?,
-            secret,
-        ))
+        let mut session = RelaySession::from_links(self.relays, SessionTransport::new(active))?;
+        session.wake = self.wake;
+        Ok((session, secret))
     }
 
     fn publish_frame(&mut self, frame: &[u8]) -> Result<(), RelayError> {
@@ -1354,7 +1499,7 @@ impl RelayRendezvous {
             return Err(RelayError::NoRelayAvailable);
         }
         let Some((link_index, incoming)) =
-            read_next_message(&mut self.relays, &mut self.next_relay).message
+            read_next_message(&mut self.relays, &mut self.next_relay, self.wake.as_ref()).message
         else {
             return if self.relays.is_empty() {
                 Err(RelayError::NoRelayAvailable)
@@ -1514,7 +1659,18 @@ fn wait_for_any_subscription(
     let deadline = Instant::now() + timeout.min(SUBSCRIPTION_TIMEOUT);
     let mut first_ready_at: Option<Instant> = None;
     let mut next = 0;
+    // Reads in a row that found nothing. Once every link has had one, only the sockets
+    // can bring more.
+    let mut idle = 0;
     while relays.iter().any(|relay| !relay.ready) {
+        if idle >= relays.len()
+            && relays
+                .iter()
+                .all(|relay| relay.io.poll_interest().is_some())
+        {
+            wait_readable(relays, None, READ_TIMEOUT);
+            idle = 0;
+        }
         if relays.is_empty() {
             return Err(RelayError::NoRelayAvailable);
         }
@@ -1532,7 +1688,13 @@ fn wait_for_any_subscription(
         }
         let index = next % relays.len();
         next = (index + 1) % relays.len();
-        match relays[index].io.read_message() {
+        let read = relays[index].io.try_read();
+        idle = if matches!(read, Ok(None)) {
+            idle + 1
+        } else {
+            0
+        };
+        match read {
             Ok(Some(Message::Text(text))) => {
                 match subscription_status(text.as_str(), &relays[index].subscription) {
                     Ok(SubscriptionStatus::Pending) => {
@@ -1653,8 +1815,8 @@ fn decode_hex(input: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        subscription_status, InviteCode, Message, RelayError, RelayRendezvous, RelayUpdate, Role,
-        SubscriptionStatus,
+        subscription_status, InviteCode, MaybeTlsStream, Message, RelayError, RelayLink,
+        RelayRendezvous, RelayUpdate, Role, SubscriptionStatus, TcpStream, WebSocket, WebSocketIo,
     };
     use crate::identity::Identity;
     use nostr::prelude::SubscriptionId;
@@ -2204,6 +2366,102 @@ mod tests {
             )
         });
         (one.join().unwrap(), two.join().unwrap())
+    }
+
+    /// A link over a real loopback socket, and the relay's end of it.
+    fn socket_link(id: usize) -> (RelayLink, WebSocket<TcpStream>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server =
+            thread::spawn(move || tungstenite::accept(listener.accept().unwrap().0).unwrap());
+        let stream = TcpStream::connect(address).unwrap();
+        stream.set_read_timeout(Some(super::READ_TIMEOUT)).unwrap();
+        let url = format!("ws://{address}/");
+        let (client, _) = tungstenite::client(url.as_str(), MaybeTlsStream::Plain(stream)).unwrap();
+        let link = RelayLink::new(
+            id,
+            Box::new(WebSocketIo(client)),
+            SubscriptionId::new("socket"),
+        );
+        (link, server.join().unwrap())
+    }
+
+    fn text_of(read: super::LinkRead) -> Option<String> {
+        read.message.map(|(_, message)| message.to_string())
+    }
+
+    #[test]
+    fn a_silent_relay_does_not_delay_a_busy_one() {
+        let (silent, _silent_server) = socket_link(0);
+        let (busy, mut server) = socket_link(1);
+        let mut links = vec![silent, busy];
+        for index in 0..60 {
+            server.write(Message::text(index.to_string())).unwrap();
+        }
+        server.flush().unwrap();
+        let started = Instant::now();
+        let mut next = 0;
+        let mut received = 0;
+        while received < 60 {
+            if let Some(text) = text_of(super::read_next_message(&mut links, &mut next, None)) {
+                assert_eq!(text, received.to_string());
+                received += 1;
+            }
+        }
+        // Waiting out the silent link between messages would take 60 read timeouts.
+        assert!(started.elapsed() < super::READ_TIMEOUT * 20);
+    }
+
+    #[test]
+    fn a_wake_up_ends_the_wait_on_the_sockets() {
+        let (link, _server) = socket_link(0);
+        let links = vec![link];
+        let (waker, wake) = super::wake_pair().unwrap();
+        let sender = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(20));
+            waker.wake();
+            waker
+        });
+        let started = Instant::now();
+        super::wait_readable(&links, Some(&wake), Duration::from_secs(60));
+        assert!(started.elapsed() < Duration::from_secs(30));
+        let _waker = sender.join().unwrap();
+        // The wake-up was consumed, so the next wait lasts its full timeout.
+        let started = Instant::now();
+        super::wait_readable(&links, Some(&wake), Duration::from_millis(100));
+        assert!(started.elapsed() >= Duration::from_millis(90));
+    }
+
+    #[test]
+    fn a_partly_received_frame_resumes_and_the_socket_stays_blocking() {
+        let (mut link, mut server) = socket_link(0);
+        // One whole frame and the first half of another, sent in a single write.
+        server
+            .get_mut()
+            .write_all(b"\x81\x05first\x81\x06sec")
+            .unwrap();
+        let links = std::slice::from_ref(&link);
+        super::wait_readable(links, None, Duration::from_secs(60));
+        assert_eq!(link.read().unwrap(), Some(Message::text("first")));
+        assert_eq!(link.read().unwrap(), None);
+        // A blocking read waits out its timeout; a socket left non-blocking would not.
+        let started = Instant::now();
+        assert_eq!(link.io.read_message().unwrap(), None);
+        assert!(started.elapsed() >= super::READ_TIMEOUT / 2);
+        server.get_mut().write_all(b"ond").unwrap();
+        super::wait_readable(std::slice::from_ref(&link), None, Duration::from_secs(60));
+        assert_eq!(link.read().unwrap(), Some(Message::text("second")));
+    }
+
+    #[test]
+    fn a_closed_socket_ends_the_wait_and_drops_the_link() {
+        let (link, server) = socket_link(7);
+        let mut links = vec![link];
+        drop(server);
+        super::wait_readable(&links, None, Duration::from_secs(60));
+        let read = super::read_next_message(&mut links, &mut 0, None);
+        assert_eq!(read.dropped, vec![7]);
+        assert!(links.is_empty());
     }
 
     #[test]
@@ -3217,6 +3475,21 @@ mod tests {
             .seen_order
             .iter()
             .all(|id| receiver.seen.contains(id)));
+    }
+
+    #[test]
+    fn a_peer_that_floods_frames_while_a_person_decides_cannot_fill_memory() {
+        let (mut sender, mut receiver) = rendezvous_pair(&reconnect_invite(), now, now);
+        let sent = super::MAX_STASHED_FRAMES + 20;
+        for index in 0..sent {
+            sender.publish_frame(&[1, index as u8]).unwrap();
+        }
+        for _ in 0..sent * 2 {
+            receiver.keep_alive().unwrap();
+        }
+        // The first frame, which an honest peer's confirmation is, is among those kept.
+        assert_eq!(receiver.stashed.len(), super::MAX_STASHED_FRAMES);
+        assert_eq!(receiver.receive_frame("test").unwrap(), [1, 0]);
     }
 
     #[test]
