@@ -257,12 +257,13 @@ impl TestServer {
 
     fn get_page(&self) -> String {
         let mut stream = self.connect();
-        write!(
+        // A server that is full closes at once, which can reset the connection before
+        // the request is written. The caller then sees an empty or refused response.
+        let _ = write!(
             stream,
             "GET / HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
             self.address
-        )
-        .unwrap();
+        );
         let mut response = String::new();
         let _ = stream.read_to_string(&mut response);
         response
