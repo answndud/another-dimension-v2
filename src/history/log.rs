@@ -175,6 +175,32 @@ impl HistoryReader {
         Ok(())
     }
 
+    /// Moves this freshly opened reader to where `previous` stopped, so that records
+    /// already authenticated are not decrypted again. That is only sound within one
+    /// V3 generation, whose complete records are never rewritten by appends, and only
+    /// when `previous` stopped after exactly `index` records. Returns `false`, leaving
+    /// this reader at the start, otherwise. Later records are still authenticated
+    /// against their index and the generation.
+    pub(crate) fn resume_after(&mut self, previous: &HistoryReader, index: u64) -> bool {
+        let same_generation = matches!(
+            (&self.format, &previous.format),
+            (LogFormat::V3 { generation: new }, LogFormat::V3 { generation: old }) if new == old
+        );
+        if !same_generation
+            || self.identity_id != previous.identity_id
+            || self.peer_id != previous.peer_id
+            || previous.truncated
+            || previous.index != index
+            || previous.valid_end > self.end
+            || self.file.seek(SeekFrom::Start(previous.valid_end)).is_err()
+        {
+            return false;
+        }
+        self.index = previous.index;
+        self.valid_end = previous.valid_end;
+        true
+    }
+
     pub(crate) fn valid_end(&self) -> u64 {
         self.valid_end
     }
