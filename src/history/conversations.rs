@@ -11,6 +11,10 @@ impl History {
     /// conversation is registered or anchored on its own. Each log is written and
     /// synced once, then the index and the anchor file are written once for all of them;
     /// doing it per conversation rewrote both files, and synced them, every time.
+    ///
+    /// A source log that does not match its anchor is copied as it is, and its new
+    /// anchor makes the copy fail the same comparison. So the finding is shown when the
+    /// conversation is next opened, instead of the copy being recorded as intact.
     pub(crate) fn copy_to_new_identity(
         source: &Identity,
         replacement: &Identity,
@@ -25,6 +29,12 @@ impl History {
         let key = replacement.storage_key();
         let index_key = derive_index_key(&key);
         let directory = data_directory()?.join(&identity_id);
+        let source_directory = data_directory()?.join(source.public_id());
+        let source_anchors = crate::anchor::load_all(
+            &source.storage_key(),
+            &source.public_id(),
+            &source_directory,
+        );
         let mut anchors = Vec::with_capacity(peers.len());
         for peer_id in &peers {
             // Read one record at a time, so memory does not grow with the history. The
@@ -66,14 +76,27 @@ impl History {
             output.flush()?;
             output.get_ref().sync_all()?;
             if let LogFormat::V3 { generation } = format {
-                anchors.push((
-                    peer_id.as_str(),
-                    crate::anchor::Anchor {
-                        generation,
-                        records,
-                        pending: None,
-                    },
-                ));
+                let recorded = source_anchors
+                    .as_ref()
+                    .map(|anchors| anchors.get(&peer_id.to_ascii_lowercase()));
+                let copied = crate::anchor::Anchor {
+                    generation,
+                    records,
+                    pending: None,
+                };
+                let anchor = match (anchor_finding(recorded, &reader.format, records), recorded) {
+                    (None, _) => copied,
+                    (Some(IntegrityWarning::Truncated { recorded, .. }), _) => {
+                        crate::anchor::Anchor {
+                            records: recorded,
+                            ..copied
+                        }
+                    }
+                    // The generations it names are not the copy's either.
+                    (Some(IntegrityWarning::UnknownGeneration), Ok(Some(recorded))) => *recorded,
+                    (Some(_), _) => crate::anchor::Anchor::UNVERIFIABLE,
+                };
+                anchors.push((peer_id.as_str(), anchor));
             }
             copy_linked_keys_to(source, replacement, peer_id)?;
         }
