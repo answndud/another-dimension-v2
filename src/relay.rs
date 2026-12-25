@@ -55,6 +55,8 @@ const READY_ACK_PREFIX: &[u8] = b"\0AD2-READY-ACK-1:";
 /// longest), and all fit in the smallest padded chat frame, which is used as the limit.
 const MAX_BOOTSTRAP_FRAME: usize = crate::channel::SMALLEST_PADDED_FRAME;
 const MAX_RELAY_MESSAGE: usize = 20 * 1024;
+/// Frames kept while a person compares the code. The protocol sends one.
+const MAX_STASHED_FRAMES: usize = 64;
 const READ_TIMEOUT: Duration = Duration::from_millis(250);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -1329,10 +1331,13 @@ impl RelayRendezvous {
     /// Services the relay connections while a person decides. Without reads, a relay's
     /// pings go unanswered and it can drop an idle connection long before the user has
     /// finished comparing the code. A frame that arrives meanwhile, such as the peer's
-    /// confirmation, is kept for `receive_frame` and not lost.
+    /// confirmation, is kept for `receive_frame` and not lost. Frames beyond the limit
+    /// are dropped, so that the holder of the invite key cannot fill memory meanwhile.
     pub fn keep_alive(&mut self) -> Result<(), RelayError> {
         if let Some(frame) = self.poll_frame()? {
-            if !(frame.starts_with(READY_REQUEST_PREFIX) || frame.starts_with(READY_ACK_PREFIX)) {
+            if self.stashed.len() < MAX_STASHED_FRAMES
+                && !(frame.starts_with(READY_REQUEST_PREFIX) || frame.starts_with(READY_ACK_PREFIX))
+            {
                 self.stashed.push_back(frame);
             }
         }
@@ -3470,6 +3475,21 @@ mod tests {
             .seen_order
             .iter()
             .all(|id| receiver.seen.contains(id)));
+    }
+
+    #[test]
+    fn a_peer_that_floods_frames_while_a_person_decides_cannot_fill_memory() {
+        let (mut sender, mut receiver) = rendezvous_pair(&reconnect_invite(), now, now);
+        let sent = super::MAX_STASHED_FRAMES + 20;
+        for index in 0..sent {
+            sender.publish_frame(&[1, index as u8]).unwrap();
+        }
+        for _ in 0..sent * 2 {
+            receiver.keep_alive().unwrap();
+        }
+        // The first frame, which an honest peer's confirmation is, is among those kept.
+        assert_eq!(receiver.stashed.len(), super::MAX_STASHED_FRAMES);
+        assert_eq!(receiver.receive_frame("test").unwrap(), [1, 0]);
     }
 
     #[test]
