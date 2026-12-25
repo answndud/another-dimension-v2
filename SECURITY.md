@@ -2,7 +2,7 @@
 
 Another Dimension v2 is a local, serverless 1:1 text chat for Apple Silicon macOS. It is a personal learning and portfolio project. **It has not had an independent security audit, and the cryptography here must not be treated as a security guarantee.** This document states what the project tries to protect, what it does not, and which weaknesses are already known.
 
-한국어 요약: 이 문서는 앱이 보호하려는 것, 보호하지 않는 것, 이미 알려진 한계를 정리합니다. 독립 감사는 받지 않았습니다. 자세한 구조는 [docs/architecture.md](docs/architecture.md), 설계 결정은 [docs/adr/](docs/adr/), 수정 이력은 [docs/security-fixes.md](docs/security-fixes.md)를 보세요.
+한국어 요약: 이 문서는 앱이 보호하려는 것, 보호하지 않는 것, 이미 알려진 한계를 정리합니다. 독립 감사는 받지 않았습니다. 자세한 구조는 [docs/architecture.md](docs/architecture.md), 수정 이력은 [docs/security-fixes.md](docs/security-fixes.md)를 보세요.
 
 ## Reporting a vulnerability
 

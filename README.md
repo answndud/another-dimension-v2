@@ -85,7 +85,6 @@ Tor 모드는 앱의 relay 연결에만 적용됩니다. 메시지 링크를 열
 |---|---|
 | [SECURITY.md](SECURITY.md) | 위협 모델, 보장하는 것과 하지 않는 것, 알려진 약점, 취약점 제보 |
 | [docs/architecture.md](docs/architecture.md) | 구성요소, 연결 흐름, 저장 키 구조 (다이어그램 포함) |
-| [docs/adr/](docs/adr/) | 설계 결정 기록 (로컬 웹 UI, Noise XX와 Nostr, 접속 코드, 백업 형식 정책, 유실 프레임과 rekey, 키 분리와 로그 세대, 데이터 위치) |
 | [docs/security-fixes.md](docs/security-fixes.md) | 발견한 문제와 수정, 회귀 테스트 기록 |
 | [docs/backup-formats.md](docs/backup-formats.md) | 백업 형식별 보호 범위와 가져오기 동작 |
 | [docs/frontend.md](docs/frontend.md) | 프런트엔드 구조와 접근성 원칙 |
