@@ -73,6 +73,7 @@ pub(crate) fn identity_logout(
     // The snapshots of ended chats hold the plaintext of their messages. Nothing can
     // read them once the identity is gone, so they should not stay in memory.
     forget_finished_chats(&mut state);
+    history::forget_listed_conversations();
     // Logging out ends every session, including this one, and prints a new
     // connection code. Otherwise a copied token would still work for the
     // next identity that logs in.
@@ -132,6 +133,7 @@ pub(crate) fn identity_replace(
         code.as_bytes(),
     )?;
     state.identity = Some(Arc::new(replacement));
+    history::forget_listed_conversations();
     Ok(())
 }
 
