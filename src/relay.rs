@@ -22,7 +22,7 @@ use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use tungstenite::client::IntoClientRequest;
 use tungstenite::protocol::WebSocketConfig;
@@ -64,6 +64,11 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Tor circuit.
 const SOCKS_CONNECT_TIMEOUT: Duration = Duration::from_secs(45);
 const SUBSCRIPTION_TIMEOUT: Duration = Duration::from_secs(15);
+/// How many relays are being connected to at the same moment, at most.
+const MAX_PARALLEL_CONNECTS: usize = 8;
+/// How long the other relays get to connect, once one has, before the rendezvous goes
+/// ahead without them. They are still used when they connect.
+const RELAY_SETTLE: Duration = Duration::from_secs(1);
 const RENDEZVOUS_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a rendezvous waits for the peer to appear on the topic before giving up.
 /// Cancelling ends it sooner. It only bounds the resources an abandoned invite holds.
@@ -414,6 +419,182 @@ impl RelayLink {
     }
 }
 
+type Opened = (usize, Box<dyn RelayIo>);
+type Opener = dyn Fn(&str, &Hold<'_>) -> Result<Box<dyn RelayIo>, RelayError> + Send + Sync;
+/// Takes note of a socket that is still being set up, so that it can be shut down.
+type Hold<'a> = dyn Fn(&TcpStream) -> io::Result<()> + 'a;
+
+/// The sockets the connecting threads are still setting up, one slot per thread.
+#[derive(Default)]
+struct Attempts {
+    abandoned: bool,
+    sockets: Vec<Option<TcpStream>>,
+}
+
+fn lock_attempts(attempts: &Mutex<Attempts>) -> std::sync::MutexGuard<'_, Attempts> {
+    attempts.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Shuts down the sockets still being set up once nobody wants them any more, so that a
+/// relay that stalls or trickles cannot keep its thread and connection after a cancel.
+struct Abandon(Arc<Mutex<Attempts>>);
+
+impl Drop for Abandon {
+    fn drop(&mut self) {
+        let mut attempts = lock_attempts(&self.0);
+        attempts.abandoned = true;
+        for socket in attempts.sockets.iter().flatten() {
+            let _ = socket.shutdown(std::net::Shutdown::Both);
+        }
+    }
+}
+
+/// The relays that are still being connected to. They are connected to at once, so that
+/// a dead one does not delay the others, and each one that connects after the rest have
+/// gone ahead is subscribed and used like them.
+struct Joining {
+    /// `None` once every attempt has ended.
+    receiver: Option<mpsc::Receiver<Opened>>,
+    /// The subscription and the REQ for it that a newly connected relay is given.
+    subscription: SubscriptionId,
+    request: String,
+    /// Why a relay closed the subscription while others were still connecting.
+    closed: Option<String>,
+    _abandon: Option<Abandon>,
+}
+
+impl Joining {
+    fn new(
+        receiver: Option<mpsc::Receiver<Opened>>,
+        subscription: SubscriptionId,
+        request: String,
+    ) -> Self {
+        Self {
+            receiver,
+            subscription,
+            request,
+            closed: None,
+            _abandon: None,
+        }
+    }
+
+    /// Connects to the endpoints on at most `MAX_PARALLEL_CONNECTS` threads, taking them
+    /// in list order. A relay's id is its place in the list, however late it connects.
+    /// The threads are given no key or secret, and end once nobody wants their results.
+    fn open(
+        endpoints: &[String],
+        subscription: SubscriptionId,
+        request: String,
+        open: Arc<Opener>,
+    ) -> Self {
+        let (sender, receiver) = mpsc::channel();
+        let waiting: VecDeque<(usize, String)> = endpoints.iter().cloned().enumerate().collect();
+        let threads = waiting.len().min(MAX_PARALLEL_CONNECTS);
+        let waiting = Arc::new(Mutex::new(waiting));
+        let attempts = Arc::new(Mutex::new(Attempts {
+            abandoned: false,
+            sockets: (0..threads).map(|_| None).collect(),
+        }));
+        for slot in 0..threads {
+            let (sender, waiting, attempts, open) = (
+                sender.clone(),
+                Arc::clone(&waiting),
+                Arc::clone(&attempts),
+                Arc::clone(&open),
+            );
+            // A thread that cannot be started leaves its share to the others.
+            let _ = std::thread::Builder::new().spawn(move || loop {
+                if lock_attempts(&attempts).abandoned {
+                    return;
+                }
+                let next = waiting
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .pop_front();
+                let Some((id, endpoint)) = next else {
+                    return;
+                };
+                let opened = open(&endpoint, &|socket| {
+                    let socket = socket.try_clone()?;
+                    let mut attempts = lock_attempts(&attempts);
+                    if attempts.abandoned {
+                        return Err(io::Error::other("relay connection abandoned"));
+                    }
+                    attempts.sockets[slot] = Some(socket);
+                    Ok(())
+                });
+                // A second handle would keep the connection open after its link is gone.
+                lock_attempts(&attempts).sockets[slot] = None;
+                if let Ok(io) = opened {
+                    if sender.send((id, io)).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+        let mut joining = Self::new(Some(receiver), subscription, request);
+        joining._abandon = Some(Abandon(attempts));
+        joining
+    }
+
+    fn pending(&self) -> bool {
+        self.receiver.is_some()
+    }
+
+    /// Adds the relays that have connected since the last call, keeping the links in list
+    /// order. With no link at all, waits up to `wait` for one.
+    fn adopt(&mut self, relays: &mut Vec<RelayLink>, wait: Duration) -> bool {
+        let Some(receiver) = &self.receiver else {
+            return false;
+        };
+        let mut added = false;
+        let mut wait = if relays.is_empty() {
+            wait
+        } else {
+            Duration::ZERO
+        };
+        loop {
+            match receiver.recv_timeout(wait) {
+                Ok((id, io)) => {
+                    let mut link = RelayLink::new(id, io, self.subscription.clone());
+                    if link.send_text(&self.request).is_ok() {
+                        let place = relays.partition_point(|other| other.id < id);
+                        relays.insert(place, link);
+                        added = true;
+                        wait = Duration::ZERO;
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => break,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    self.receiver = None;
+                    break;
+                }
+            }
+        }
+        added
+    }
+
+    /// Waits for the relays to start with: all of them, or those that have connected
+    /// `settle` after the first one did.
+    fn gather(&mut self, relays: &mut Vec<RelayLink>, settle: Duration) {
+        while relays.is_empty() && self.pending() {
+            self.adopt(relays, READ_TIMEOUT);
+        }
+        let deadline = Instant::now() + settle;
+        while self.pending() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+            self.adopt(relays, Duration::ZERO);
+        }
+    }
+
+    /// The error once no link is left and none is coming.
+    fn exhausted(&mut self, otherwise: RelayError) -> RelayError {
+        self.closed
+            .take()
+            .map_or(otherwise, RelayError::SubscriptionClosed)
+    }
+}
+
 /// What one round of reading the links produced.
 struct LinkRead {
     /// The link that had a message, and the message.
@@ -491,6 +672,8 @@ pub struct RelaySession {
     pending_gap_update: Option<RelayUpdate>,
     /// Ends a wait in `poll` early. Only the chat worker has one.
     wake: Option<WakeReceiver>,
+    /// Relays of the rendezvous that had not finished connecting.
+    joining: Joining,
 }
 
 impl RelaySession {
@@ -503,14 +686,16 @@ impl RelaySession {
     ) -> Result<Self, RelayError> {
         let link = RelayLink::new(
             0,
-            Box::new(WebSocketIo(open_socket(endpoint, tor_socks)?)),
+            Box::new(WebSocketIo(open_socket(endpoint, tor_socks, &|_| Ok(()))?)),
             new_subscription_id()?,
         );
-        Self::from_links(vec![link], transport)
+        let joining = Joining::new(None, link.subscription.clone(), String::new());
+        Self::from_links(vec![link], joining, transport)
     }
 
     fn from_links(
         mut relays: Vec<RelayLink>,
+        mut joining: Joining,
         transport: SessionTransport,
     ) -> Result<Self, RelayError> {
         let (keys, peer_author, session_tag) = transport.relay_credentials();
@@ -523,6 +708,9 @@ impl RelaySession {
             .author(peer_author);
         let request = ClientMessage::req(subscription.clone(), vec![filter]);
         let text = request.as_json();
+        joining.subscription = subscription.clone();
+        joining.request = text.clone();
+        joining.closed = None;
         let mut index = 0;
         while index < relays.len() {
             let close =
@@ -556,7 +744,7 @@ impl RelaySession {
                 index += 1;
             }
         }
-        wait_for_any_subscription(&mut relays, SUBSCRIPTION_TIMEOUT)?;
+        wait_for_any_subscription(&mut relays, &mut joining, SUBSCRIPTION_TIMEOUT)?;
 
         Ok(Self {
             relays,
@@ -572,6 +760,7 @@ impl RelaySession {
             publish_unknown: VecDeque::new(),
             pending_gap_update: None,
             wake: None,
+            joining,
         })
     }
 
@@ -588,21 +777,28 @@ impl RelaySession {
         let event_id = event.id.to_string();
         let text = ClientMessage::event(event).as_json();
         let mut awaiting = BTreeSet::new();
-        let mut index = 0;
-        while index < self.relays.len() {
-            // REQ is sent when each RelayLink is created. EOSE only marks the
-            // end of historical results; it does not mean the subscription
-            // becomes active. Publish to every subscribed socket so a late
-            // EOSE on a shared relay cannot lose the first live message.
-            if self.relays[index].send_text(&text).is_err() {
-                self.remove_relay(index);
-            } else {
-                awaiting.insert(self.relays[index].id);
-                index += 1;
+        // With every link gone, a relay still connecting is waited for, but not for ever.
+        let give_up = Instant::now() + SOCKS_CONNECT_TIMEOUT;
+        while awaiting.is_empty() {
+            if self.joining.adopt(&mut self.relays, READ_TIMEOUT) {
+                self.next_relay = 0;
             }
-        }
-        if awaiting.is_empty() {
-            return Err(RelayError::Disconnected);
+            let mut index = 0;
+            while index < self.relays.len() {
+                // REQ is sent when each RelayLink is created. EOSE only marks the
+                // end of historical results; it does not mean the subscription
+                // becomes active. Publish to every subscribed socket so a late
+                // EOSE on a shared relay cannot lose the first live message.
+                if self.relays[index].send_text(&text).is_err() {
+                    self.remove_relay(index);
+                } else {
+                    awaiting.insert(self.relays[index].id);
+                    index += 1;
+                }
+            }
+            if awaiting.is_empty() && (!self.joining.pending() || Instant::now() >= give_up) {
+                return Err(RelayError::Disconnected);
+            }
         }
         self.pending_publishes.insert(event_id.clone(), awaiting);
         Ok(event_id)
@@ -628,16 +824,18 @@ impl RelaySession {
             }
             return Ok(Some(RelayUpdate::MessagesLost { count: skipped }));
         }
+        if self.joining.adopt(&mut self.relays, READ_TIMEOUT) {
+            self.next_relay = 0;
+        }
         if self.relays.is_empty() {
-            return Err(RelayError::Disconnected);
+            self.check_relays_left()?;
+            return Ok(None);
         }
         let read = read_next_message(&mut self.relays, &mut self.next_relay, self.wake.as_ref());
         for id in read.dropped {
             self.remove_pending_relay(id);
         }
-        if self.relays.is_empty() {
-            return Err(RelayError::Disconnected);
-        }
+        self.check_relays_left()?;
         let Some((link_index, message)) = read.message else {
             return Ok(None);
         };
@@ -722,9 +920,8 @@ impl RelaySession {
                         message,
                     } if subscription_id.as_ref() == &self.relays[link_index].subscription => {
                         self.remove_relay(link_index);
-                        if self.relays.is_empty() {
-                            return Err(RelayError::SubscriptionClosed(message.to_string()));
-                        }
+                        self.joining.closed = Some(message.to_string());
+                        self.check_relays_left()?;
                     }
                     _ => {}
                 },
@@ -736,20 +933,24 @@ impl RelaySession {
                     .is_err()
                 {
                     self.remove_relay(link_index);
-                    if self.relays.is_empty() {
-                        return Err(RelayError::Disconnected);
-                    }
+                    self.check_relays_left()?;
                 }
             }
             Message::Close(_) => {
                 self.remove_relay(link_index);
-                if self.relays.is_empty() {
-                    return Err(RelayError::Disconnected);
-                }
+                self.check_relays_left()?;
             }
             Message::Binary(_) | Message::Pong(_) | Message::Frame(_) => {}
         }
         Ok(None)
+    }
+
+    /// Fails once every link is gone and no relay is still connecting.
+    fn check_relays_left(&mut self) -> Result<(), RelayError> {
+        if self.relays.is_empty() && !self.joining.pending() {
+            return Err(self.joining.exhausted(RelayError::Disconnected));
+        }
+        Ok(())
     }
 
     fn remove_relay(&mut self, index: usize) {
@@ -785,9 +986,17 @@ impl RelaySession {
     }
 }
 
+fn socket_opener(tor_socks: Option<SocketAddr>) -> Arc<Opener> {
+    Arc::new(move |endpoint: &str, hold: &Hold<'_>| {
+        open_socket(endpoint, tor_socks, hold)
+            .map(|socket| Box::new(WebSocketIo(socket)) as Box<dyn RelayIo>)
+    })
+}
+
 fn open_socket(
     endpoint: &str,
     tor_socks: Option<SocketAddr>,
+    hold: &Hold<'_>,
 ) -> Result<WebSocket<MaybeTlsStream<TcpStream>>, RelayError> {
     validate_relay_endpoint(endpoint)?;
     ensure_tls_crypto_provider()?;
@@ -807,10 +1016,11 @@ fn open_socket(
         if !proxy.ip().is_loopback() || proxy.port() == 0 {
             return Err(RelayError::InvalidEndpoint);
         }
-        connect_socks5(proxy, &host, port)?
+        connect_socks5(proxy, &host, port, hold)?
     } else {
         connect_tcp(&host, port)?
     };
+    hold(&stream)?;
     stream.set_read_timeout(Some(CONNECT_TIMEOUT))?;
     stream.set_write_timeout(Some(CONNECT_TIMEOUT))?;
     let (mut socket, _) = client_tls_with_config(request, stream, Some(config), None).map_err(
@@ -883,8 +1093,14 @@ fn authenticate_socks5(stream: &mut TcpStream) -> Result<(), RelayError> {
     Ok(())
 }
 
-fn connect_socks5(proxy: SocketAddr, host: &str, port: u16) -> Result<TcpStream, RelayError> {
+fn connect_socks5(
+    proxy: SocketAddr,
+    host: &str,
+    port: u16,
+    hold: &Hold<'_>,
+) -> Result<TcpStream, RelayError> {
     let mut stream = TcpStream::connect_timeout(&proxy, CONNECT_TIMEOUT)?;
+    hold(&stream)?;
     // The proxy answers the CONNECT request only once its circuit to the relay is built,
     // and a connection with credentials of its own gets a circuit of its own, so this
     // wait is much longer than a direct TCP connect.
@@ -1117,6 +1333,8 @@ pub struct RelayRendezvous {
     stashed: VecDeque<Vec<u8>>,
     /// Ends a wait on the relays early. Handed on to the session.
     wake: Option<WakeReceiver>,
+    /// Relays still connecting. Handed on to the session.
+    joining: Joining,
 }
 
 impl RelayRendezvous {
@@ -1142,13 +1360,14 @@ impl RelayRendezvous {
         role: Role,
         tor_socks: Option<SocketAddr>,
     ) -> Result<Self, RelayError> {
-        Self::connect_with(endpoints, invite, role, |endpoint| {
-            open_socket(endpoint, tor_socks)
-                .map(WebSocketIo)
-                .map(|socket| Box::new(socket) as Box<dyn RelayIo>)
+        let (endpoints, open) = (endpoints.to_vec(), socket_opener(tor_socks));
+        Self::begin(invite, role, |subscription, request| {
+            Joining::open(&endpoints, subscription, request, open)
         })
     }
 
+    /// Connects through `open`, one endpoint after another.
+    #[cfg(test)]
     fn connect_with<F>(
         endpoints: &[String],
         invite: &InviteCode,
@@ -1158,6 +1377,25 @@ impl RelayRendezvous {
     where
         F: FnMut(&str) -> Result<Box<dyn RelayIo>, RelayError>,
     {
+        Self::begin(invite, role, |subscription, request| {
+            let (sender, receiver) = mpsc::channel();
+            for (id, endpoint) in endpoints.iter().enumerate() {
+                if validate_relay_endpoint(endpoint).is_err() {
+                    continue;
+                }
+                if let Ok(io) = open(endpoint) {
+                    let _ = sender.send((id, io));
+                }
+            }
+            Joining::new(Some(receiver), subscription, request)
+        })
+    }
+
+    fn begin(
+        invite: &InviteCode,
+        role: Role,
+        connect: impl FnOnce(SubscriptionId, String) -> Joining,
+    ) -> Result<Self, RelayError> {
         let (listen, publish) = invite.rendezvous_at(unix_now())?;
         let attempt_tag = match role {
             Role::Initiator => Some(random_hex(16)?),
@@ -1175,28 +1413,14 @@ impl RelayRendezvous {
         if let Some(attempt) = &attempt_tag {
             filter = filter.custom_tag(SingleLetterTag::LOWERCASE_S, attempt.clone());
         }
+        let request = ClientMessage::req(subscription.clone(), vec![filter]).as_json();
+        let mut joining = connect(subscription, request);
         let mut relays = Vec::new();
-        for (id, endpoint) in endpoints.iter().enumerate() {
-            if validate_relay_endpoint(endpoint).is_err() {
-                continue;
-            }
-            let Ok(io) = open(endpoint) else {
-                continue;
-            };
-            let mut link = RelayLink::new(id, io, subscription.clone());
-            if link
-                .send_text(
-                    &ClientMessage::req(subscription.clone(), vec![filter.clone()]).as_json(),
-                )
-                .is_ok()
-            {
-                relays.push(link);
-            }
-        }
+        joining.gather(&mut relays, RELAY_SETTLE);
         if relays.is_empty() {
             return Err(RelayError::NoRelayAvailable);
         }
-        wait_for_any_subscription(&mut relays, SUBSCRIPTION_TIMEOUT)?;
+        wait_for_any_subscription(&mut relays, &mut joining, SUBSCRIPTION_TIMEOUT)?;
         Ok(Self {
             relays,
             next_relay: 0,
@@ -1213,6 +1437,7 @@ impl RelayRendezvous {
             confirmation_timeout: CONFIRMATION_TIMEOUT,
             stashed: VecDeque::new(),
             wake: None,
+            joining,
         })
     }
 
@@ -1358,7 +1583,8 @@ impl RelayRendezvous {
         let peer_frame =
             self.receive_frame_within("peer confirmation", self.confirmation_wait())?;
         let active = pending.receive_peer_confirmation(&peer_frame)?;
-        let mut session = RelaySession::from_links(self.relays, SessionTransport::new(active))?;
+        let mut session =
+            RelaySession::from_links(self.relays, self.joining, SessionTransport::new(active))?;
         session.wake = self.wake;
         Ok(session)
     }
@@ -1401,7 +1627,8 @@ impl RelayRendezvous {
                 self.publish_frame(&active.write_message(ACK)?)?;
             }
         }
-        let mut session = RelaySession::from_links(self.relays, SessionTransport::new(active))?;
+        let mut session =
+            RelaySession::from_links(self.relays, self.joining, SessionTransport::new(active))?;
         session.wake = self.wake;
         Ok((session, secret))
     }
@@ -1433,24 +1660,45 @@ impl RelayRendezvous {
             .finalize(&self.listen[self.publish].1)?;
         let serialized = ClientMessage::event(event).as_json();
         let mut delivered = false;
-        let mut index = 0;
-        while index < self.relays.len() {
-            // All links already sent REQ during connect_with. Do not gate an
-            // ephemeral rendezvous frame on EOSE: a late shared relay is
-            // subscribed and can deliver this same event immediately.
-            if self.relays[index].send_text(&serialized).is_err() {
-                self.relays.remove(index);
+        // As in `RelaySession::send`.
+        let give_up = Instant::now() + SOCKS_CONNECT_TIMEOUT;
+        while !delivered {
+            if self
+                .cancelled
+                .as_ref()
+                .is_some_and(|token| token.load(Ordering::SeqCst))
+            {
+                return Err(RelayError::Cancelled);
+            }
+            if self.joining.adopt(&mut self.relays, READ_TIMEOUT) {
                 self.next_relay = 0;
-            } else {
-                delivered = true;
-                index += 1;
+            }
+            let mut index = 0;
+            while index < self.relays.len() {
+                // All links already sent their REQ. Do not gate an ephemeral
+                // rendezvous frame on EOSE: a late shared relay is subscribed and
+                // can deliver this same event immediately.
+                if self.relays[index].send_text(&serialized).is_err() {
+                    self.relays.remove(index);
+                    self.next_relay = 0;
+                } else {
+                    delivered = true;
+                    index += 1;
+                }
+            }
+            if !delivered && (!self.joining.pending() || Instant::now() >= give_up) {
+                return Err(RelayError::NoRelayAvailable);
             }
         }
-        if delivered {
-            Ok(())
-        } else {
-            Err(RelayError::NoRelayAvailable)
+        Ok(())
+    }
+
+    /// Fails once every link is gone and no relay is still connecting.
+    fn check_relays_left(&mut self) -> Result<(), RelayError> {
+        if self.relays.is_empty() && !self.joining.pending() {
+            return Err(self.joining.exhausted(RelayError::NoRelayAvailable));
         }
+        Ok(())
     }
 
     fn receive_frame(&mut self, stage: &'static str) -> Result<Vec<u8>, RelayError> {
@@ -1495,17 +1743,18 @@ impl RelayRendezvous {
         {
             return Err(RelayError::Cancelled);
         }
+        if self.joining.adopt(&mut self.relays, READ_TIMEOUT) {
+            self.next_relay = 0;
+        }
         if self.relays.is_empty() {
-            return Err(RelayError::NoRelayAvailable);
+            self.check_relays_left()?;
+            return Ok(None);
         }
         let Some((link_index, incoming)) =
             read_next_message(&mut self.relays, &mut self.next_relay, self.wake.as_ref()).message
         else {
-            return if self.relays.is_empty() {
-                Err(RelayError::NoRelayAvailable)
-            } else {
-                Ok(None)
-            };
+            self.check_relays_left()?;
+            return Ok(None);
         };
         match incoming {
             Message::Text(text) => match RelayMessage::from_json(text.as_str()) {
@@ -1576,9 +1825,8 @@ impl RelayRendezvous {
                     } if subscription_id.as_ref() == &self.relays[link_index].subscription => {
                         self.relays.remove(link_index);
                         self.next_relay = 0;
-                        if self.relays.is_empty() {
-                            return Err(RelayError::SubscriptionClosed(message.to_string()));
-                        }
+                        self.joining.closed = Some(message.to_string());
+                        self.check_relays_left()?;
                         Ok(None)
                     }
                     RelayMessage::Ok { .. } => Ok(None),
@@ -1599,18 +1847,14 @@ impl RelayRendezvous {
                 {
                     self.relays.remove(link_index);
                     self.next_relay = 0;
-                    if self.relays.is_empty() {
-                        return Err(RelayError::NoRelayAvailable);
-                    }
+                    self.check_relays_left()?;
                 }
                 Ok(None)
             }
             Message::Close(_) => {
                 self.relays.remove(link_index);
                 self.next_relay = 0;
-                if self.relays.is_empty() {
-                    return Err(RelayError::NoRelayAvailable);
-                }
+                self.check_relays_left()?;
                 Ok(None)
             }
             Message::Binary(_) | Message::Pong(_) | Message::Frame(_) => Ok(None),
@@ -1654,15 +1898,26 @@ fn subscription_status(
 
 fn wait_for_any_subscription(
     relays: &mut Vec<RelayLink>,
+    joining: &mut Joining,
     timeout: Duration,
 ) -> Result<(), RelayError> {
-    let deadline = Instant::now() + timeout.min(SUBSCRIPTION_TIMEOUT);
+    let timeout = timeout.min(SUBSCRIPTION_TIMEOUT);
+    let mut deadline = Instant::now() + timeout;
     let mut first_ready_at: Option<Instant> = None;
     let mut next = 0;
     // Reads in a row that found nothing. Once every link has had one, only the sockets
     // can bring more.
     let mut idle = 0;
-    while relays.iter().any(|relay| !relay.ready) {
+    while relays.iter().any(|relay| !relay.ready) || (relays.is_empty() && joining.pending()) {
+        // A relay that connects now gets as long to answer as the others had.
+        if joining.adopt(relays, READ_TIMEOUT) {
+            deadline = Instant::now() + timeout;
+            next = 0;
+            idle = 0;
+        }
+        if relays.is_empty() && joining.pending() {
+            continue;
+        }
         if idle >= relays.len()
             && relays
                 .iter()
@@ -1680,11 +1935,13 @@ fn wait_for_any_subscription(
             return Ok(());
         }
         if Instant::now() >= deadline {
-            return if relays.iter().any(|relay| relay.ready) {
-                Ok(())
-            } else {
-                Err(RelayError::TimedOut("relay subscription"))
-            };
+            if relays.iter().any(|relay| relay.ready) {
+                return Ok(());
+            }
+            // Wait for the relays still connecting, but not for ever.
+            if !joining.pending() || Instant::now() >= deadline + SOCKS_CONNECT_TIMEOUT {
+                return Err(RelayError::TimedOut("relay subscription"));
+            }
         }
         let index = next % relays.len();
         next = (index + 1) % relays.len();
@@ -2657,7 +2914,11 @@ mod tests {
             links.push(link);
         }
         assert!(matches!(
-            super::wait_for_any_subscription(&mut links, Duration::from_millis(350)),
+            super::wait_for_any_subscription(
+                &mut links,
+                &mut super::Joining::new(None, SubscriptionId::new("unused"), String::new()),
+                Duration::from_millis(350)
+            ),
             Err(RelayError::TimedOut("relay subscription"))
         ));
 
@@ -3263,7 +3524,7 @@ mod tests {
         let (host, port) = ("relay.primal.net", 443);
         // Ours: each connection offers credentials of its own.
         let ours: Vec<_> = (0..4)
-            .map(|_| super::connect_socks5(socks, host, port).unwrap())
+            .map(|_| super::connect_socks5(socks, host, port, &|_| Ok(())).unwrap())
             .collect();
         // A control group: plain SOCKS5 with no credentials, which Tor groups together.
         let plain: Vec<_> = (0..4)
@@ -3716,7 +3977,7 @@ mod tests {
     #[test]
     fn socks_connection_offers_username_authentication_so_tor_can_isolate_circuits() {
         let (proxy, server) = fake_socks_proxy(2);
-        drop(super::connect_socks5(proxy, "relay.example", 443).unwrap());
+        drop(super::connect_socks5(proxy, "relay.example", 443, &|_| Ok(())).unwrap());
         let transcript = server.join().unwrap();
         assert!(transcript.offered_methods.contains(&2), "{transcript:?}");
         assert_eq!(transcript.hostname, b"relay.example");
@@ -3733,7 +3994,7 @@ mod tests {
         let mut seen = std::collections::HashSet::new();
         for _ in 0..5 {
             let (proxy, server) = fake_socks_proxy(2);
-            drop(super::connect_socks5(proxy, "relay.example", 443).unwrap());
+            drop(super::connect_socks5(proxy, "relay.example", 443, &|_| Ok(())).unwrap());
             let credentials = server.join().unwrap().credentials.unwrap();
             assert!(seen.insert(credentials), "credentials were reused");
         }
@@ -3742,7 +4003,7 @@ mod tests {
     #[test]
     fn a_proxy_that_needs_no_authentication_still_works_and_gets_no_credentials() {
         let (proxy, server) = fake_socks_proxy(0);
-        drop(super::connect_socks5(proxy, "relay.example", 443).unwrap());
+        drop(super::connect_socks5(proxy, "relay.example", 443, &|_| Ok(())).unwrap());
         let transcript = server.join().unwrap();
         assert_eq!(transcript.credentials, None);
         assert_eq!(transcript.hostname, b"relay.example");
@@ -3751,7 +4012,7 @@ mod tests {
     #[test]
     fn a_proxy_that_accepts_none_of_our_methods_is_an_error_not_a_direct_connection() {
         let (proxy, server) = fake_socks_proxy(0xff);
-        let error = super::connect_socks5(proxy, "relay.example", 443).unwrap_err();
+        let error = super::connect_socks5(proxy, "relay.example", 443, &|_| Ok(())).unwrap_err();
         assert!(format!("{error:?}").contains("authentication"), "{error:?}");
         assert_eq!(server.join().unwrap().hostname, Vec::<u8>::new());
     }
@@ -3775,7 +4036,7 @@ mod tests {
             stream.read_exact(&mut password).unwrap();
             stream.write_all(&[1, 1]).unwrap();
         });
-        let error = super::connect_socks5(proxy, "relay.example", 443).unwrap_err();
+        let error = super::connect_socks5(proxy, "relay.example", 443, &|_| Ok(())).unwrap_err();
         assert!(format!("{error:?}").contains("rejected"), "{error:?}");
         server.join().unwrap();
     }
@@ -3832,7 +4093,7 @@ mod tests {
         });
 
         let endpoint = format!("wss://127.0.0.1:{}", relay_address.port());
-        assert!(super::open_socket(&endpoint, Some(proxy)).is_err());
+        assert!(super::open_socket(&endpoint, Some(proxy), &|_| Ok(())).is_err());
         proxy_server.join().unwrap();
         assert!(!direct_seen_rx.recv_timeout(Duration::from_secs(2)).unwrap());
         direct_probe.join().unwrap();
@@ -4014,5 +4275,251 @@ mod tests {
             }
         }
         assert!(got);
+    }
+
+    /// An opener over the fake network that holds back the endpoint `held` until the
+    /// returned sender is used, as a relay that is slow to connect would.
+    fn opener_holding(
+        network: &FakeRelayNetwork,
+        held: &'static str,
+    ) -> (Arc<super::Opener>, Sender<()>) {
+        let (release, gate) = mpsc::channel::<()>();
+        let gate = Mutex::new(gate);
+        let network = network.clone();
+        let open: Arc<super::Opener> = Arc::new(move |endpoint: &str, _: &super::Hold<'_>| {
+            if endpoint == held {
+                // Long enough that only code waiting for this relay ever sees it expire.
+                let _ = gate.lock().unwrap().recv_timeout(Duration::from_secs(20));
+            }
+            network.open(endpoint)
+        });
+        (open, release)
+    }
+
+    fn rendezvous_through(
+        endpoints: &[&str],
+        invite: &InviteCode,
+        role: Role,
+        open: Arc<super::Opener>,
+    ) -> Result<RelayRendezvous, RelayError> {
+        let endpoints: Vec<String> = endpoints.iter().map(|&url| url.to_owned()).collect();
+        RelayRendezvous::begin(invite, role, |subscription, request| {
+            super::Joining::open(&endpoints, subscription, request, open)
+        })
+    }
+
+    fn link_ids(links: &[RelayLink]) -> Vec<usize> {
+        links.iter().map(|link| link.id).collect()
+    }
+
+    /// Runs both users up to their sessions. `ready` is called once both rendezvous
+    /// exist, before either has sent anything.
+    fn pair_through(
+        a: (Vec<&'static str>, Arc<super::Opener>),
+        b: (Vec<&'static str>, Arc<super::Opener>),
+        ready: impl FnOnce(),
+    ) -> (super::RelaySession, super::RelaySession) {
+        let invite_code = InviteCode::generate().unwrap().code().to_owned();
+        let (first, second) = (Identity::create().unwrap().0, Identity::create().unwrap().0);
+        let first_is_responder = first.public_key() < second.public_key();
+        let barrier = Arc::new(Barrier::new(3));
+        let run = |(endpoints, open): (Vec<&'static str>, Arc<super::Opener>),
+                   identity: Identity,
+                   role: Role| {
+            let (barrier, invite_code) = (Arc::clone(&barrier), invite_code.clone());
+            thread::spawn(move || {
+                let invite = InviteCode::parse(&invite_code).unwrap();
+                let mut rendezvous = rendezvous_through(&endpoints, &invite, role, open).unwrap();
+                barrier.wait();
+                rendezvous.timeout = Duration::from_secs(10);
+                rendezvous.peer_wait = Duration::from_secs(10);
+                let channel = rendezvous.complete_handshake().unwrap();
+                let verification = rendezvous.authenticate(channel, &identity, None).unwrap();
+                rendezvous.confirm(verification).unwrap()
+            })
+        };
+        let roles = if first_is_responder {
+            (Role::Responder, Role::Initiator)
+        } else {
+            (Role::Initiator, Role::Responder)
+        };
+        let task_a = run(a, first, roles.0);
+        let task_b = run(b, second, roles.1);
+        barrier.wait();
+        ready();
+        (task_a.join().unwrap(), task_b.join().unwrap())
+    }
+
+    fn poll_until(session: &mut super::RelaySession, done: impl Fn(&super::RelaySession) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done(session) {
+            assert!(Instant::now() < deadline, "the session never got there");
+            session.poll().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_relay_that_is_slow_to_connect_does_not_hold_up_the_rendezvous() {
+        let network = FakeRelayNetwork::default();
+        let (open, _release) = opener_holding(&network, "wss://slow.test");
+        let invite = InviteCode::generate().unwrap();
+        let rendezvous = rendezvous_through(
+            &["wss://slow.test", "wss://good.test"],
+            &invite,
+            Role::Responder,
+            open,
+        )
+        .unwrap();
+        assert_eq!(link_ids(&rendezvous.relays), [1]);
+        assert!(rendezvous.joining.pending());
+    }
+
+    #[test]
+    fn a_shared_relay_that_connects_late_still_brings_the_two_users_together() {
+        let network = FakeRelayNetwork::default();
+        let (open_a, release_a) = opener_holding(&network, "wss://shared.test");
+        let (open_b, release_b) = opener_holding(&network, "wss://shared.test");
+        let (mut a, mut b) = pair_through(
+            (vec!["wss://shared.test", "wss://only-a.test"], open_a),
+            (vec!["wss://shared.test", "wss://only-b.test"], open_b),
+            || {
+                release_a.send(()).unwrap();
+                release_b.send(()).unwrap();
+            },
+        );
+        // It takes its place in list order, not in the order of connecting.
+        assert_eq!(link_ids(&a.relays), [0, 1]);
+        assert_eq!(link_ids(&b.relays), [0, 1]);
+        a.send(b"over the late relay").unwrap();
+        assert!(
+            matches!(b.receive().unwrap(), RelayUpdate::Messages(messages) if messages == [b"over the late relay".to_vec()])
+        );
+    }
+
+    #[test]
+    fn a_relay_that_connects_after_the_session_began_is_subscribed_and_takes_over() {
+        let network = FakeRelayNetwork::default();
+        let (open_a, release_a) = opener_holding(&network, "wss://late.test");
+        let (open_b, release_b) = opener_holding(&network, "wss://late.test");
+        let (mut a, mut b) = pair_through(
+            (vec!["wss://first.test", "wss://late.test"], open_a),
+            (vec!["wss://first.test", "wss://late.test"], open_b),
+            || {},
+        );
+        assert_eq!(link_ids(&a.relays), [0]);
+        // Losing the only link does not end the session while another relay is coming.
+        for session in [&mut a, &mut b] {
+            session.remove_relay(0);
+            assert!(session.poll().unwrap().is_none());
+        }
+        release_a.send(()).unwrap();
+        release_b.send(()).unwrap();
+        poll_until(&mut a, |session| link_ids(&session.relays) == [1]);
+        poll_until(&mut b, |session| link_ids(&session.relays) == [1]);
+        a.send(b"over the late relay").unwrap();
+        assert!(
+            matches!(b.receive().unwrap(), RelayUpdate::Messages(messages) if messages == [b"over the late relay".to_vec()])
+        );
+    }
+
+    #[test]
+    fn many_relays_are_connected_on_a_bounded_number_of_threads() {
+        let (active, peak, tried) = (
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let open: Arc<super::Opener> = {
+            let (active, peak, tried) = (active, Arc::clone(&peak), Arc::clone(&tried));
+            Arc::new(move |_: &str, _: &super::Hold<'_>| {
+                peak.fetch_max(active.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                thread::sleep(Duration::from_millis(5));
+                active.fetch_sub(1, Ordering::SeqCst);
+                tried.fetch_add(1, Ordering::SeqCst);
+                Err(RelayError::Disconnected)
+            })
+        };
+        let invite = InviteCode::generate().unwrap();
+        let endpoints = ["wss://dead.test"; 40];
+        let error = rendezvous_through(&endpoints, &invite, Role::Responder, open)
+            .err()
+            .unwrap();
+        assert!(matches!(error, RelayError::NoRelayAvailable), "{error:?}");
+        assert_eq!(tried.load(Ordering::SeqCst), 40);
+        assert!(peak.load(Ordering::SeqCst) <= super::MAX_PARALLEL_CONNECTS);
+    }
+
+    #[test]
+    fn giving_up_shuts_down_a_connection_that_is_still_being_set_up() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let endpoint = format!("wss://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let joining = super::Joining::open(
+            &[endpoint],
+            SubscriptionId::new("unused"),
+            String::new(),
+            super::socket_opener(None),
+        );
+        let (mut stream, _) = listener.accept().unwrap();
+        // The TLS greeting arrives, and nothing is ever answered.
+        let mut byte = [0; 1];
+        stream.read_exact(&mut byte).unwrap();
+        drop(joining);
+        // Well inside the connect timeout that would otherwise end it.
+        stream
+            .set_read_timeout(Some(super::CONNECT_TIMEOUT / 2))
+            .unwrap();
+        let mut rest = Vec::new();
+        stream.read_to_end(&mut rest).unwrap();
+    }
+
+    #[test]
+    fn relays_connected_at_once_through_tor_each_use_their_own_credentials() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let proxy = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let mut streams = Vec::new();
+            // All three are accepted before any is answered: they are open together.
+            for _ in 0..3 {
+                streams.push(listener.accept().unwrap().0);
+            }
+            streams
+                .into_iter()
+                .map(|mut stream| {
+                    let mut greeting = [0; 4];
+                    stream.read_exact(&mut greeting).unwrap();
+                    stream.write_all(&[5, 2]).unwrap();
+                    let mut head = [0; 2];
+                    stream.read_exact(&mut head).unwrap();
+                    let mut user = vec![0; head[1] as usize + 1];
+                    stream.read_exact(&mut user).unwrap();
+                    let mut password = vec![0; *user.last().unwrap() as usize];
+                    stream.read_exact(&mut password).unwrap();
+                    stream.write_all(&[1, 0]).unwrap();
+                    let mut request = [0; 5];
+                    stream.read_exact(&mut request).unwrap();
+                    let mut host = vec![0; request[4] as usize + 2];
+                    stream.read_exact(&mut host).unwrap();
+                    host.truncate(request[4] as usize);
+                    (String::from_utf8(host).unwrap(), (user, password))
+                })
+                .collect::<Vec<_>>()
+        });
+        let endpoints = ["a", "b", "c"].map(|name| format!("wss://{name}.invalid"));
+        let _joining = super::Joining::open(
+            &endpoints,
+            SubscriptionId::new("unused"),
+            String::new(),
+            super::socket_opener(Some(proxy)),
+        );
+        let seen = server.join().unwrap();
+        // The proxy is asked for each name, so none was resolved here.
+        let hosts: BTreeSet<_> = seen.iter().map(|(host, _)| host.as_str()).collect();
+        assert_eq!(
+            hosts,
+            BTreeSet::from(["a.invalid", "b.invalid", "c.invalid"])
+        );
+        let credentials: std::collections::HashSet<_> =
+            seen.iter().map(|(_, credentials)| credentials).collect();
+        assert_eq!(credentials.len(), 3);
     }
 }
