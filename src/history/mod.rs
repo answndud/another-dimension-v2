@@ -328,6 +328,7 @@ mod transfer_workspace;
 mod wire;
 
 pub(crate) use backup::*;
+pub(crate) use conversations::*;
 pub(crate) use index::*;
 pub(crate) use linked_keys::*;
 pub(crate) use log::*;

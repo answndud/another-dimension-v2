@@ -2,6 +2,87 @@
 
 use super::*;
 
+/// The on-disk state of one log as `list` saw it. The change time is compared as well as
+/// the version, because a program can put a modification time back but not a change time.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct LogStamp {
+    version: HistoryFileVersion,
+    changed: (i64, i64),
+}
+
+fn log_stamp(file: &File) -> io::Result<Option<LogStamp>> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let version = history_file_version(file)?;
+        let metadata = file.metadata()?;
+        Ok(Some(LogStamp {
+            version,
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        }))
+    }
+    // Without an inode and a change time a replaced file cannot be told apart, so
+    // nothing is remembered and every listing reads every record.
+    #[cfg(not(unix))]
+    {
+        let _ = file;
+        Ok(None)
+    }
+}
+
+/// What a complete, authenticated read of one log found.
+#[derive(Clone, Copy)]
+struct ListedLog {
+    stamp: LogStamp,
+    format: LogFormat,
+    valid_end: u64,
+    count: u64,
+    last: Option<u64>,
+}
+
+impl ListedLog {
+    /// Whether the records counted then are still the start of the log: the file is
+    /// untouched, or it only became longer within the same generation. In the second case
+    /// the earlier records are not authenticated again.
+    fn still_begins(&self, stamp: LogStamp, format: LogFormat) -> bool {
+        let (old, new) = (self.stamp.version, stamp.version);
+        self.format == format
+            && !format.needs_migration()
+            && (self.stamp == stamp
+                || (old.device == new.device && old.inode == new.inode && old.length < new.length))
+    }
+}
+
+type ListedLogs = HashMap<String, ListedLog>;
+
+/// Remembers in memory what listing found, so that it does not decrypt every record of
+/// every conversation each time. It holds peer ids, message counts and times of the last
+/// messages, so it is dropped with the identity (`forget_listed_conversations`).
+#[derive(Default)]
+pub(crate) struct ListCache(Mutex<HashMap<PathBuf, Arc<ListedLogs>>>);
+
+static LIST_CACHE: OnceLock<Mutex<Arc<ListCache>>> = OnceLock::new();
+
+/// The cache for listings that start now. A listing that is still running when the
+/// identity is dropped keeps the old one, which is freed when it finishes.
+pub(crate) fn list_cache() -> Arc<ListCache> {
+    let current = LIST_CACHE.get_or_init(Default::default);
+    Arc::clone(&current.lock().unwrap_or_else(|error| error.into_inner()))
+}
+
+pub(crate) fn forget_listed_conversations() {
+    let current = LIST_CACHE.get_or_init(Default::default);
+    *current.lock().unwrap_or_else(|error| error.into_inner()) = Arc::default();
+}
+
+/// Read the records that `reader` has not passed yet and return the time of the last one.
+fn read_to_end(reader: &mut HistoryReader, mut last: Option<u64>) -> io::Result<Option<u64>> {
+    while let Some(message) = reader.next_record()? {
+        last = Some(message.unix_time);
+    }
+    Ok(last)
+}
+
 impl History {
     /// Re-encrypts every conversation of `source`, with its linked keys, into the
     /// directory of `replacement`.
@@ -113,29 +194,75 @@ impl History {
     }
 
     pub fn list(identity: &Identity) -> io::Result<Vec<Summary>> {
+        Self::list_with(identity, &list_cache())
+    }
+
+    /// `list` with the cache chosen by the caller, who takes it while the identity is
+    /// known to be logged in.
+    pub(crate) fn list_with(identity: &Identity, cache: &ListCache) -> io::Result<Vec<Summary>> {
         let identity_id = identity.public_id();
         let directory = data_directory()?.join(&identity_id);
         if !directory.exists() {
             return Ok(Vec::new());
         }
         let peers = read_index(identity, &identity_id, &directory)?;
+        // The cache is locked only to take and to put back this snapshot, never while a
+        // log is read.
+        let known = cache
+            .0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&directory)
+            .cloned()
+            .unwrap_or_default();
+        let mut listed = ListedLogs::with_capacity(peers.len());
         let mut summaries = Vec::with_capacity(peers.len());
         for peer_id in peers {
-            let mut reader = Self::reader_for_identity_copy(identity, &peer_id)?;
-            let mut message_count = 0usize;
-            let mut last_message = None;
-            while let Some(message) = reader.next_record()? {
-                message_count = message_count
-                    .checked_add(1)
-                    .ok_or_else(|| invalid_data("history record count overflow"))?;
-                last_message = Some(message.unix_time);
+            // The stamp is taken under the same lock that fixes the reader's length.
+            let (mut reader, stamp) =
+                Self::locked_reader(identity, &peer_id, |reader| log_stamp(&reader.file))?;
+            let format = reader.format;
+            let mut found = None;
+            if let (Some(old), Some(stamp)) = (known.get(&peer_id), stamp) {
+                if old.still_begins(stamp, format) {
+                    reader.resume_at(old.valid_end, old.count)?;
+                    // A log that was cut and then appended to also looks longer. Its
+                    // records do not line up with the old position, so this fails and the
+                    // whole log is read below, which decides whether it is an error.
+                    found = read_to_end(&mut reader, old.last).ok();
+                    if found.is_none() {
+                        reader.rewind()?;
+                    }
+                }
+            }
+            let last_message = match found {
+                Some(last) => last,
+                None => read_to_end(&mut reader, None)?,
+            };
+            if let Some(stamp) = stamp.filter(|stamp| stamp.version.length == reader.end) {
+                listed.insert(
+                    peer_id.clone(),
+                    ListedLog {
+                        stamp,
+                        format,
+                        valid_end: reader.valid_end(),
+                        count: reader.index(),
+                        last: last_message,
+                    },
+                );
             }
             summaries.push(Summary {
                 peer_id,
-                message_count,
+                message_count: usize::try_from(reader.index())
+                    .map_err(|_| invalid_data("history record count overflow"))?,
                 last_message,
             });
         }
+        cache
+            .0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(directory, Arc::new(listed));
         summaries.sort_by_key(|summary| std::cmp::Reverse(summary.last_message));
         Ok(summaries)
     }

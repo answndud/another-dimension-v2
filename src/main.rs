@@ -42,7 +42,7 @@ use std::process::Command;
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 
 use std::sync::{Arc, Mutex};
 

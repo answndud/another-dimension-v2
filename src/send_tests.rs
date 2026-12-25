@@ -1153,7 +1153,7 @@ fn closed_test_operation_with_sender(
             next_index: 0,
             reader: history::HistoryReader::empty_for_test(File::open("/dev/null").unwrap()),
         })),
-        sender,
+        sender: sender.into(),
         cancelled: Arc::new(AtomicBool::new(true)),
     })
 }
@@ -1192,7 +1192,7 @@ fn connected_restore_test_operation(
             message_epoch: 0,
         }),
         message_reader: Mutex::new(None),
-        sender,
+        sender: sender.into(),
         cancelled: Arc::new(AtomicBool::new(false)),
     });
     (operation, receiver)
@@ -1496,7 +1496,7 @@ fn live_chat_rejects_unframed_text_without_waiting_for_history_lock() {
             message_epoch: 0,
         }),
         message_reader: Mutex::new(None),
-        sender: mpsc::channel().0,
+        sender: mpsc::channel().0.into(),
         cancelled: Arc::new(AtomicBool::new(false)),
     });
 
@@ -1631,7 +1631,7 @@ fn restore_merge_acceptance_is_async_idempotent_and_reports_final_state() {
             message_epoch: 0,
         }),
         message_reader: Mutex::new(None),
-        sender: mpsc::channel().0,
+        sender: mpsc::channel().0.into(),
         cancelled: Arc::new(AtomicBool::new(false)),
     });
     let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
@@ -1707,7 +1707,7 @@ fn restore_merge_api_returns_202_without_waiting_and_status_reports_completion()
             message_epoch: 0,
         }),
         message_reader: Mutex::new(None),
-        sender: command_sender,
+        sender: command_sender.into(),
         cancelled: Arc::new(AtomicBool::new(false)),
     });
     let mut chats = HashMap::new();
@@ -2010,7 +2010,7 @@ fn chat_operation_apis_are_scoped_to_the_creating_identity() {
             message_epoch: 0,
         }),
         message_reader: Mutex::new(None),
-        sender,
+        sender: sender.into(),
         cancelled: Arc::new(AtomicBool::new(false)),
     });
     let mut chats = HashMap::new();
@@ -2112,7 +2112,7 @@ fn restore_merge_serializes_snapshot_count_with_pre_and_post_replace_appends() {
             message_epoch: 0,
         }),
         message_reader: Mutex::new(None),
-        sender: command_sender,
+        sender: command_sender.into(),
         cancelled: Arc::new(AtomicBool::new(false)),
     });
 
@@ -2568,7 +2568,7 @@ fn queued_message_is_not_acknowledged_if_worker_exits() {
         let command = receiver.recv().unwrap();
         drop(command);
     });
-    assert!(submit_chat_message(&sender, "unsent".into(), Duration::from_secs(1)).is_err());
+    assert!(submit_chat_message(&sender.into(), "unsent".into(), Duration::from_secs(1)).is_err());
     worker.join().unwrap();
 }
 
@@ -2583,7 +2583,7 @@ fn message_is_acknowledged_after_worker_processing() {
             panic!("expected message");
         }
     });
-    assert!(submit_chat_message(&sender, "hello".into(), Duration::from_secs(1)).is_ok());
+    assert!(submit_chat_message(&sender.into(), "hello".into(), Duration::from_secs(1)).is_ok());
     worker.join().unwrap();
 }
 

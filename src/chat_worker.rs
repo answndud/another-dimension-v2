@@ -19,12 +19,38 @@ pub(crate) enum ChatCommand {
     Cancel,
 }
 
+/// Sends commands to the chat worker and ends its wait on the relay sockets.
+pub(crate) struct CommandSender {
+    commands: Sender<ChatCommand>,
+    waker: relay::Waker,
+}
+
+impl CommandSender {
+    pub(crate) fn new(commands: Sender<ChatCommand>, waker: relay::Waker) -> Self {
+        Self { commands, waker }
+    }
+
+    pub(crate) fn send(&self, command: ChatCommand) -> Result<(), mpsc::SendError<ChatCommand>> {
+        self.commands.send(command)?;
+        self.waker.wake();
+        Ok(())
+    }
+}
+
+/// For tests that have no worker waiting on relays.
+#[cfg(test)]
+impl From<Sender<ChatCommand>> for CommandSender {
+    fn from(commands: Sender<ChatCommand>) -> Self {
+        Self::new(commands, relay::wake_pair().unwrap().0)
+    }
+}
+
 pub(crate) struct ChatOperation {
     pub(crate) owner_identity_id: String,
     pub(crate) history_state_lock: Mutex<()>,
     pub(crate) snapshot: Mutex<ChatSnapshot>,
     pub(crate) message_reader: Mutex<Option<MessagePageReader>>,
-    pub(crate) sender: Sender<ChatCommand>,
+    pub(crate) sender: CommandSender,
     pub(crate) cancelled: Arc<AtomicBool>,
 }
 
@@ -152,7 +178,7 @@ pub(crate) fn chat_update(operation: &ChatOperation, update: impl FnOnce(&mut Ch
 }
 
 pub(crate) fn submit_chat_message(
-    sender: &Sender<ChatCommand>,
+    sender: &CommandSender,
     text: String,
     timeout: Duration,
 ) -> Result<(), String> {
@@ -248,17 +274,59 @@ pub(crate) fn read_chat_history_page(
     expected_count: usize,
     limit: usize,
 ) -> io::Result<Vec<history::StoredMessage>> {
+    let page = read_page(
+        state,
+        identity,
+        peer_id,
+        epoch,
+        cursor,
+        expected_count,
+        limit,
+    );
+    if page.is_err() {
+        // Forget the reader and its checkpoints: the next request authenticates the
+        // log from its start.
+        *state = None;
+    }
+    page
+}
+
+/// Opens a reader at record `position`, starting from what `previous` has already
+/// authenticated if it read the same chat in the same epoch.
+fn reader_at(
+    previous: Option<&MessagePageReader>,
+    identity: &Identity,
+    peer_id: &str,
+    epoch: u64,
+    position: usize,
+) -> io::Result<history::HistoryReader> {
+    let mut reader = history::History::reader_for_identity_copy(identity, peer_id)?;
+    if let Some(page) = previous.filter(|page| page.peer_id == peer_id && page.epoch == epoch) {
+        reader.resume_after(&page.reader, position as u64);
+    }
+    for _ in reader.index()..position as u64 {
+        if reader.next_record()?.is_none() {
+            break;
+        }
+    }
+    Ok(reader)
+}
+
+fn read_page(
+    state: &mut Option<MessagePageReader>,
+    identity: &Identity,
+    peer_id: &str,
+    epoch: u64,
+    cursor: usize,
+    expected_count: usize,
+    limit: usize,
+) -> io::Result<Vec<history::StoredMessage>> {
     let limit = limit.min(256);
     let reset = state.as_ref().is_none_or(|page| {
         page.peer_id != peer_id || page.epoch != epoch || page.next_index != cursor
     });
     if reset {
-        let mut reader = history::History::reader_for_identity_copy(identity, peer_id)?;
-        for _ in 0..cursor {
-            if reader.next_record()?.is_none() {
-                break;
-            }
-        }
+        let reader = reader_at(state.as_ref(), identity, peer_id, epoch, cursor)?;
         *state = Some(MessagePageReader {
             peer_id: peer_id.to_owned(),
             epoch,
@@ -276,12 +344,9 @@ pub(crate) fn read_chat_history_page(
         }
     }
     if result.len() < limit && cursor.saturating_add(result.len()) < expected_count {
-        let mut reader = history::History::reader_for_identity_copy(identity, peer_id)?;
-        for _ in 0..cursor.saturating_add(result.len()) {
-            if reader.next_record()?.is_none() {
-                break;
-            }
-        }
+        // The cached reader cannot see past the length it captured.
+        let position = cursor.saturating_add(result.len());
+        let mut reader = reader_at(state.as_ref(), identity, peer_id, epoch, position)?;
         while result.len() < limit {
             match reader.next_record()? {
                 Some(message) => result.push(message),
@@ -418,6 +483,7 @@ pub(crate) fn spawn_chat_worker(
     operation: Arc<ChatOperation>,
     state_handle: Arc<Mutex<State>>,
     commands: Receiver<ChatCommand>,
+    wake: relay::WakeReceiver,
     role: RoleForChat,
     code: Zeroizing<String>,
     expected_peer: Option<[u8; 32]>,
@@ -448,6 +514,7 @@ pub(crate) fn spawn_chat_worker(
             }
             .map_err(|error| relay_failure_message(&error, "connect", tor_socks.is_some()))?;
             rendezvous.set_cancellation_token(Arc::clone(&cancelled));
+            rendezvous.set_wake(wake);
             let channel = rendezvous
                 .complete_handshake()
                 .map_err(|error| relay_failure_message(&error, "handshake", tor_socks.is_some()))?;
@@ -502,7 +569,8 @@ pub(crate) fn spawn_chat_worker(
                     rendezvous.keep_alive().map_err(|error| {
                         relay_failure_message(&error, "confirmation", tor_socks.is_some())
                     })?;
-                    match commands.recv_timeout(Duration::from_millis(250)) {
+                    // `keep_alive` does the waiting, and a command ends it early.
+                    match commands.try_recv() {
                         Ok(ChatCommand::Confirm) => break verification,
                         Ok(ChatCommand::Cancel) => return Err("취소되었습니다.".to_owned()),
                         Ok(ChatCommand::Send(_, _)) => {}
@@ -517,10 +585,8 @@ pub(crate) fn spawn_chat_worker(
                                         .to_owned()));
                         }
                         Ok(ChatCommand::ResolveHistoryRestore(_)) => {}
-                        Err(RecvTimeoutError::Timeout) => {}
-                        Err(RecvTimeoutError::Disconnected) => {
-                            return Err("취소되었습니다.".to_owned())
-                        }
+                        Err(TryRecvError::Empty) => {}
+                        Err(TryRecvError::Disconnected) => return Err("취소되었습니다.".to_owned()),
                     }
                 }
             };
@@ -550,8 +616,19 @@ pub(crate) fn spawn_chat_worker(
                 })?;
                 session
             };
-            let (history, entries, message_count, storage_error, pending_previous_ids) = match history::History::open_for_chat(&identity, &peer_id) {
-                Ok((mut history, message_count, recovered_partial)) => {
+            let (history, entries, message_count, storage_error, pending_previous_ids) = match history::History::open_for_chat_with_reader(&identity, &peer_id) {
+                Ok((mut history, message_count, recovered_partial, reader)) => {
+                    // The scan that just authenticated the log serves the first pages.
+                    if let (Some(reader), Ok(snapshot), Ok(mut page)) =
+                        (reader, operation.snapshot.lock(), operation.message_reader.lock())
+                    {
+                        *page = Some(MessagePageReader {
+                            peer_id: peer_id.clone(),
+                            epoch: snapshot.message_epoch,
+                            next_index: message_count,
+                            reader,
+                        });
+                    }
                     let (pending, link_error) = match history::pending_local_identity_links(&identity, &peer_id, &previous_identity_ids) {
                         Ok(pending) => (pending, None),
                         Err(error) => (previous_identity_ids.clone(), Some(format!("이전 신원 연결 정보를 읽지 못했습니다. 재확인이 필요합니다: {error}"))),
