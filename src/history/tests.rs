@@ -4556,6 +4556,15 @@ fn identity_replacement_copies_everything_with_one_index_and_anchor_write() {
             old_format_log(&old, peer, format, &entries),
         )
         .unwrap();
+        // This program never anchored a log of an older format.
+        crate::anchor::store(
+            &old.storage_key(),
+            &old.public_id(),
+            log_path(&old, peer).parent().unwrap(),
+            peer,
+            None,
+        )
+        .unwrap();
     }
     let mut links = (HashSet::new(), HashSet::new());
     links.1.insert("7b".repeat(32));
@@ -4681,4 +4690,132 @@ fn failed_identity_replacement_leaves_the_source_usable_and_can_be_retried() {
             History::read_for_identity_copy(&old, peer).unwrap()
         );
     }
+}
+
+/// Replaces `old` and returns the new identity.
+fn replaced(old: &Identity) -> Identity {
+    let (replacement, _) = Identity::create().unwrap();
+    old.copy_local_data_to(&replacement).unwrap();
+    replacement
+}
+
+/// Cuts the log of `peer` at a record boundary, so that only `keep` records are left.
+fn cut_log(identity: &Identity, peer: &str, keep: usize) {
+    let path = conversation_path(identity, peer);
+    let bytes = std::fs::read(&path).unwrap();
+    let (_, records) = records_of(&bytes);
+    let end = records.get(keep).map_or(bytes.len(), |next| next.start);
+    std::fs::write(&path, &bytes[..end]).unwrap();
+}
+
+#[test]
+fn a_cut_log_is_still_reported_after_the_identity_was_replaced() {
+    let _data = IsolatedData::new();
+    let (old, _) = Identity::create().unwrap();
+    let (cut, intact) = ("a1".repeat(32), "a2".repeat(32));
+    append_messages(&old, &cut, 5);
+    append_messages(&old, &intact, 3);
+    cut_log(&old, &cut, 3);
+    let recorded = Some(super::IntegrityWarning::Truncated {
+        recorded: 5,
+        found: 3,
+    });
+    // The finding survives any number of replacements, and an open that shows nothing.
+    let second = replaced(&replaced(&old));
+    drop(History::open(&second, &cut).unwrap());
+    assert_eq!(warning_on_open(&second, &cut), recorded);
+    assert_eq!(warning_on_open(&second, &cut), None, "reported once");
+    assert_eq!(warning_on_open(&second, &intact), None);
+    // The old identity stays as the recovery source, with its own evidence.
+    assert_eq!(warning_on_open(&old, &cut), recorded);
+}
+
+#[test]
+fn an_old_copy_of_a_log_is_still_reported_after_the_identity_was_replaced() {
+    let _data = IsolatedData::new();
+    let (old, _) = Identity::create().unwrap();
+    let peer = "a3".repeat(32);
+    append_messages(&old, &peer, 4);
+    let path = conversation_path(&old, &peer);
+    let before_delete = std::fs::read(&path).unwrap();
+    History::delete_time_range(&old, &peer, 0, 0).unwrap();
+    std::fs::write(&path, before_delete).unwrap();
+    // A log in an older format where this program had written the current one.
+    let older_format = "a8".repeat(32);
+    append_messages(&old, &older_format, 2);
+    let bytes = old_format_log(
+        &old,
+        &older_format,
+        super::LogFormat::V2,
+        &[message(1, "x")],
+    );
+    std::fs::write(conversation_path(&old, &older_format), bytes).unwrap();
+    let new = replaced(&replaced(&old));
+    assert_eq!(
+        warning_on_open(&new, &older_format),
+        Some(super::IntegrityWarning::UnknownGeneration)
+    );
+    assert_eq!(
+        warning_on_open(&new, &peer),
+        Some(super::IntegrityWarning::UnknownGeneration)
+    );
+    assert_eq!(warning_on_open(&new, &peer), None, "reported once");
+    // A log that is gone stops the replacement, as before, and its anchor is kept.
+    std::fs::remove_file(&path).unwrap();
+    let (failed, _) = Identity::create().unwrap();
+    let anchor = path.with_file_name("conversations.anchor");
+    let recorded = std::fs::read(&anchor).unwrap();
+    assert!(old.copy_local_data_to(&failed).is_err());
+    assert_eq!(std::fs::read(&anchor).unwrap(), recorded);
+}
+
+#[test]
+fn an_unreadable_anchor_does_not_stop_a_replacement_and_is_still_reported() {
+    let _data = IsolatedData::new();
+    let (old, _) = Identity::create().unwrap();
+    let peers = ["a4".repeat(32), "a5".repeat(32)];
+    for peer in &peers {
+        append_messages(&old, peer, 2);
+    }
+    let anchor = super::data_directory()
+        .unwrap()
+        .join(old.public_id())
+        .join("conversations.anchor");
+    std::fs::write(&anchor, b"damaged").unwrap();
+    let new = replaced(&replaced(&old));
+    for peer in &peers {
+        assert_eq!(
+            warning_on_open(&new, peer),
+            Some(super::IntegrityWarning::AnchorUnreadable)
+        );
+        assert_eq!(warning_on_open(&new, peer), None, "reported once");
+    }
+    assert_eq!(std::fs::read(&anchor).unwrap(), b"damaged");
+}
+
+#[test]
+fn logs_without_an_anchor_and_logs_ahead_of_it_replace_without_a_warning() {
+    let _data = IsolatedData::new();
+    let (old, _) = Identity::create().unwrap();
+    let (ahead, unanchored) = ("a6".repeat(32), "a7".repeat(32));
+    let directory = super::data_directory().unwrap().join(old.public_id());
+    append_messages(&old, &ahead, 2);
+    let anchor = std::fs::read(directory.join("conversations.anchor")).unwrap();
+    // As after a crash between a write and its anchor update: one log is ahead of the
+    // file, the other is not in it.
+    append_messages(&old, &ahead, 2);
+    append_messages(&old, &unanchored, 3);
+    std::fs::write(directory.join("conversations.anchor"), anchor).unwrap();
+    let new = replaced(&old);
+    assert_eq!(warning_on_open(&new, &ahead), None);
+    assert_eq!(warning_on_open(&new, &unanchored), None);
+    // Both are watched from now on.
+    cut_log(&new, &unanchored, 1);
+    assert_eq!(
+        warning_on_open(&new, &unanchored),
+        Some(super::IntegrityWarning::Truncated {
+            recorded: 3,
+            found: 1
+        })
+    );
 }

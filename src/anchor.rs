@@ -19,6 +19,7 @@
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce};
+use std::collections::HashMap;
 use std::io::{self, Write};
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
@@ -62,6 +63,19 @@ pub(crate) enum Verdict {
     /// The log is a generation that was never installed: an older copy was put back, or
     /// the file was replaced by another one.
     UnknownGeneration,
+    /// The anchor of the log this one was copied from could not be read.
+    Unverifiable,
+}
+
+impl Anchor {
+    /// Recorded for a log copied from one whose own anchor could not be read, so that
+    /// opening the copy says so. No log has this generation, and only an anchor that
+    /// announces a replacement (which has `pending`) records it otherwise.
+    pub(crate) const UNVERIFIABLE: Anchor = Anchor {
+        generation: NO_GENERATION,
+        records: 0,
+        pending: None,
+    };
 }
 
 pub(crate) fn verify(
@@ -72,6 +86,9 @@ pub(crate) fn verify(
     let Some(anchor) = anchor else {
         return Verdict::Unanchored;
     };
+    if *anchor == Anchor::UNVERIFIABLE {
+        return Verdict::Unverifiable;
+    }
     if anchor.generation == generation {
         if records < anchor.records {
             Verdict::Truncated {
@@ -222,6 +239,22 @@ pub(crate) fn store_new(
         .lock()
         .map_err(|_| io::Error::other("history anchor unavailable"))?;
     write_all(storage_key, identity_id, directory, &entries)
+}
+
+/// The recorded state of every conversation, by peer id.
+pub(crate) fn load_all(
+    storage_key: &[u8; 32],
+    identity_id: &str,
+    directory: &Path,
+) -> io::Result<HashMap<String, Anchor>> {
+    let _guard = LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .map_err(|_| io::Error::other("history anchor unavailable"))?;
+    Ok(read_all(storage_key, identity_id, directory)?
+        .into_iter()
+        .map(|(peer, anchor)| (crate::hex::encode(&peer), anchor))
+        .collect())
 }
 
 /// The recorded state of one conversation, if any.

@@ -690,6 +690,33 @@ pub(crate) fn random_nonce() -> io::Result<[u8; NONCE_BYTES]> {
     Ok(nonce)
 }
 
+/// Compares a log's generation and record count with its anchor, which is an error if
+/// the anchor file could not be read.
+pub(crate) fn anchor_finding<E>(
+    anchor: Result<Option<&crate::anchor::Anchor>, E>,
+    format: &LogFormat,
+    records: u64,
+) -> Option<IntegrityWarning> {
+    let Ok(anchor) = anchor else {
+        return Some(IntegrityWarning::AnchorUnreadable);
+    };
+    let generation = match format {
+        LogFormat::V3 { generation } => *generation,
+        // A log of an older format cannot have been the one this program anchored.
+        LogFormat::V1 | LogFormat::V2 => {
+            return anchor.map(|_| IntegrityWarning::UnknownGeneration);
+        }
+    };
+    match crate::anchor::verify(anchor, generation, records) {
+        crate::anchor::Verdict::Unanchored | crate::anchor::Verdict::Consistent => None,
+        crate::anchor::Verdict::Truncated { recorded, found } => {
+            Some(IntegrityWarning::Truncated { recorded, found })
+        }
+        crate::anchor::Verdict::UnknownGeneration => Some(IntegrityWarning::UnknownGeneration),
+        crate::anchor::Verdict::Unverifiable => Some(IntegrityWarning::AnchorUnreadable),
+    }
+}
+
 impl History {
     /// Open a chat history without collecting its messages in memory. The chat
     /// API pages directly from the encrypted file and keeps only the count.
@@ -1069,26 +1096,7 @@ impl History {
             self.directory(),
             &self.peer_id,
         );
-        let generation = match format {
-            LogFormat::V3 { generation } => Some(*generation),
-            LogFormat::V1 | LogFormat::V2 => None,
-        };
-        match (&loaded, generation) {
-            (Err(_), _) => Some(IntegrityWarning::AnchorUnreadable),
-            // A log of an older format cannot have been the one this program anchored.
-            (Ok(anchor), None) => anchor.map(|_| IntegrityWarning::UnknownGeneration),
-            (Ok(anchor), Some(generation)) => {
-                match crate::anchor::verify(anchor.as_ref(), generation, records) {
-                    crate::anchor::Verdict::Unanchored | crate::anchor::Verdict::Consistent => None,
-                    crate::anchor::Verdict::Truncated { recorded, found } => {
-                        Some(IntegrityWarning::Truncated { recorded, found })
-                    }
-                    crate::anchor::Verdict::UnknownGeneration => {
-                        Some(IntegrityWarning::UnknownGeneration)
-                    }
-                }
-            }
-        }
+        anchor_finding(loaded.as_ref().map(Option::as_ref), format, records)
     }
 
     /// Compares the log that was just opened with the recorded state. Without a finding
