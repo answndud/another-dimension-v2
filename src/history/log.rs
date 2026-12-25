@@ -129,10 +129,11 @@ pub(crate) const CHECKPOINT_INTERVAL: u64 = 256;
 /// prevents later appends from extending the offered snapshot; an atomic
 /// replacement leaves this reader on the original inode.
 pub(crate) struct HistoryReader {
-    pub(crate) file: File,
-    pub(crate) key: Zeroizing<[u8; 32]>,
-    pub(crate) identity_id: String,
-    pub(crate) peer_id: String,
+    pub(crate) file: std::io::BufReader<File>,
+    /// Offset of the next unread byte, tracked here so that reading a record needs no
+    /// `lseek`.
+    pub(crate) offset: u64,
+    pub(crate) cipher: RecordCipher,
     pub(crate) index: u64,
     pub(crate) end: u64,
     pub(crate) valid_end: u64,
@@ -145,7 +146,7 @@ pub(crate) struct HistoryReader {
 
 impl HistoryReader {
     pub(crate) fn position(&mut self) -> io::Result<u64> {
-        self.file.stream_position()
+        Ok(self.offset)
     }
 
     pub(crate) fn index(&self) -> u64 {
@@ -153,16 +154,18 @@ impl HistoryReader {
     }
 
     pub(crate) fn has_remaining(&mut self) -> io::Result<bool> {
-        Ok(self.file.stream_position()? < self.end)
+        Ok(self.offset < self.end)
     }
 
     #[cfg(test)]
     pub(crate) fn empty_for_test(file: File) -> Self {
         Self {
-            file,
-            key: Zeroizing::new([0; 32]),
-            identity_id: "00".repeat(32),
-            peer_id: "11".repeat(32),
+            file: std::io::BufReader::new(file),
+            offset: 0,
+            cipher: RecordCipher {
+                cipher: ChaCha20Poly1305::new(&Default::default()),
+                aad: vec![0; 8],
+            },
             index: 0,
             end: 0,
             valid_end: 0,
@@ -177,6 +180,7 @@ impl HistoryReader {
     pub(crate) fn rewind(&mut self) -> io::Result<()> {
         let header_len = self.format.header_len();
         self.file.seek(SeekFrom::Start(header_len))?;
+        self.offset = header_len;
         self.index = 0;
         self.valid_end = header_len;
         self.truncated = false;
@@ -195,10 +199,7 @@ impl HistoryReader {
             (&self.format, &previous.format),
             (LogFormat::V3 { generation: new }, LogFormat::V3 { generation: old }) if new == old
         );
-        if !same_generation
-            || self.identity_id != previous.identity_id
-            || self.peer_id != previous.peer_id
-        {
+        if !same_generation || !self.cipher.same_log(&previous.cipher) {
             return false;
         }
         self.checkpoints.clone_from(&previous.checkpoints);
@@ -222,6 +223,7 @@ impl HistoryReader {
         if self.file.seek(SeekFrom::Start(offset)).is_err() {
             return false;
         }
+        self.offset = offset;
         self.index = index;
         self.valid_end = offset;
         true
@@ -233,6 +235,7 @@ impl HistoryReader {
             return Err(invalid_data("invalid append refresh offset"));
         }
         self.file.seek(SeekFrom::Start(offset))?;
+        self.offset = offset;
         self.index = index;
         self.valid_end = offset;
         Ok(())
@@ -247,7 +250,7 @@ impl HistoryReader {
     }
 
     pub(crate) fn next_record(&mut self) -> io::Result<Option<StoredMessage>> {
-        let position = self.file.stream_position()?;
+        let position = self.offset;
         if position == self.end {
             return Ok(None);
         }
@@ -270,25 +273,7 @@ impl HistoryReader {
         let mut record = vec![0; length];
         self.file.read_exact(&mut record)?;
         let (nonce, encrypted) = record.split_at(NONCE_BYTES);
-        let record_key = record_key(&self.format, &self.key);
-        let cipher = ChaCha20Poly1305::new_from_slice(record_key.as_ref())
-            .map_err(|_| invalid_data("invalid history key"))?;
-        let plain = Zeroizing::new(
-            cipher
-                .decrypt(
-                    Nonce::from_slice(nonce),
-                    Payload {
-                        msg: encrypted,
-                        aad: &associated_data(
-                            &self.identity_id,
-                            &self.peer_id,
-                            self.index,
-                            &self.format,
-                        ),
-                    },
-                )
-                .map_err(|_| invalid_data("history authentication failed"))?,
-        );
+        let plain = self.cipher.decrypt(self.index, nonce, encrypted)?;
         let message = decode_history_plain(&plain, self.format.is_legacy())?;
         #[cfg(test)]
         TEST_DECRYPTED_RECORDS.with(|count| count.set(count.get() + 1));
@@ -296,7 +281,8 @@ impl HistoryReader {
             .index
             .checked_add(1)
             .ok_or_else(|| invalid_data("history record index overflow"))?;
-        self.valid_end = self.file.stream_position()?;
+        self.offset = position + 4 + length as u64;
+        self.valid_end = self.offset;
         if self.index == (self.checkpoints.len() as u64 + 1) * CHECKPOINT_INTERVAL {
             self.checkpoints.push(self.valid_end);
         }
@@ -328,10 +314,9 @@ pub(crate) fn history_reader_from_file(
         return Err(invalid_data("history snapshot header is incomplete"));
     }
     Ok(HistoryReader {
-        file,
-        key,
-        identity_id,
-        peer_id,
+        cipher: RecordCipher::new(&key, &identity_id, &peer_id, &format)?,
+        file: std::io::BufReader::new(file),
+        offset: format.header_len(),
         index: 0,
         end,
         valid_end: format.header_len(),
@@ -412,6 +397,104 @@ pub(crate) fn migrate_history_streaming(
     result
 }
 
+/// The cipher of one log, for working through many of its records: the record key is
+/// derived once, and the cipher wipes it when dropped. Each record is still encrypted
+/// under its own random nonce and authenticated with its own index.
+pub(crate) struct RecordCipher {
+    cipher: ChaCha20Poly1305,
+    /// `associated_data`, whose last 8 bytes are replaced by each record's index.
+    aad: Vec<u8>,
+}
+
+impl RecordCipher {
+    pub(crate) fn new(
+        key: &[u8; 32],
+        identity_id: &str,
+        peer_id: &str,
+        format: &LogFormat,
+    ) -> io::Result<Self> {
+        Ok(Self {
+            cipher: ChaCha20Poly1305::new_from_slice(record_key(format, key).as_ref())
+                .map_err(|_| invalid_data("invalid history key"))?,
+            aad: associated_data(identity_id, peer_id, 0, format),
+        })
+    }
+
+    /// Whether both belong to the same identity, peer and format.
+    fn same_log(&self, other: &Self) -> bool {
+        self.aad[..self.aad.len() - 8] == other.aad[..other.aad.len() - 8]
+    }
+
+    fn set_index(&mut self, index: u64) {
+        let start = self.aad.len() - 8;
+        self.aad[start..].copy_from_slice(&index.to_be_bytes());
+    }
+
+    fn decrypt(
+        &mut self,
+        index: u64,
+        nonce: &[u8],
+        encrypted: &[u8],
+    ) -> io::Result<Zeroizing<Vec<u8>>> {
+        self.set_index(index);
+        let payload = Payload {
+            msg: encrypted,
+            aad: &self.aad,
+        };
+        self.cipher
+            .decrypt(Nonce::from_slice(nonce), payload)
+            .map(Zeroizing::new)
+            .map_err(|_| invalid_data("history authentication failed"))
+    }
+
+    pub(crate) fn encode(&mut self, index: u64, message: &StoredMessage) -> io::Result<Vec<u8>> {
+        let text = message.text.as_bytes();
+        if text.is_empty() || text.len() > MAX_MESSAGE_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid message size",
+            ));
+        }
+        let mut plain = Zeroizing::new(Vec::with_capacity(14 + text.len() + 144));
+        plain.extend_from_slice(&message.unix_time.to_be_bytes());
+        plain.push(match message.sender {
+            MessageSender::Me => 0,
+            MessageSender::Other => 1,
+        });
+        plain.extend_from_slice(&(text.len() as u32).to_be_bytes());
+        plain.extend_from_slice(text);
+        match &message.proof {
+            Some(proof) => {
+                plain.push(1);
+                plain.extend_from_slice(&proof.id);
+                plain.extend_from_slice(&proof.signer);
+                plain.extend_from_slice(&proof.recipient);
+                plain.extend_from_slice(&proof.signature);
+            }
+            None => plain.push(0),
+        }
+        let nonce_bytes = random_nonce()?;
+        self.set_index(index);
+        let encrypted = self
+            .cipher
+            .encrypt(
+                Nonce::from_slice(&nonce_bytes),
+                Payload {
+                    msg: &plain,
+                    aad: &self.aad,
+                },
+            )
+            .map_err(|_| io::Error::other("history encryption failed"))?;
+        let length = u32::try_from(NONCE_BYTES + encrypted.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "record too large"))?;
+        let mut record = Vec::with_capacity(4 + length as usize);
+        record.extend_from_slice(&length.to_be_bytes());
+        record.extend_from_slice(&nonce_bytes);
+        record.extend_from_slice(&encrypted);
+        Ok(record)
+    }
+}
+
 pub(crate) fn encode_record(
     key: &[u8; 32],
     identity_id: &str,
@@ -420,51 +503,7 @@ pub(crate) fn encode_record(
     format: &LogFormat,
     message: &StoredMessage,
 ) -> io::Result<Vec<u8>> {
-    let text = message.text.as_bytes();
-    if text.is_empty() || text.len() > MAX_MESSAGE_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "invalid message size",
-        ));
-    }
-    let mut plain = Zeroizing::new(Vec::with_capacity(14 + text.len() + 144));
-    plain.extend_from_slice(&message.unix_time.to_be_bytes());
-    plain.push(match message.sender {
-        MessageSender::Me => 0,
-        MessageSender::Other => 1,
-    });
-    plain.extend_from_slice(&(text.len() as u32).to_be_bytes());
-    plain.extend_from_slice(text);
-    match &message.proof {
-        Some(proof) => {
-            plain.push(1);
-            plain.extend_from_slice(&proof.id);
-            plain.extend_from_slice(&proof.signer);
-            plain.extend_from_slice(&proof.recipient);
-            plain.extend_from_slice(&proof.signature);
-        }
-        None => plain.push(0),
-    }
-    let nonce_bytes = random_nonce()?;
-    let record_key = record_key(format, key);
-    let cipher = ChaCha20Poly1305::new_from_slice(record_key.as_ref())
-        .map_err(|_| io::Error::other("history key unavailable"))?;
-    let encrypted = cipher
-        .encrypt(
-            Nonce::from_slice(&nonce_bytes),
-            Payload {
-                msg: &plain,
-                aad: &associated_data(identity_id, peer_id, index, format),
-            },
-        )
-        .map_err(|_| io::Error::other("history encryption failed"))?;
-    let length = u32::try_from(NONCE_BYTES + encrypted.len())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "record too large"))?;
-    let mut record = Vec::with_capacity(4 + length as usize);
-    record.extend_from_slice(&length.to_be_bytes());
-    record.extend_from_slice(&nonce_bytes);
-    record.extend_from_slice(&encrypted);
-    Ok(record)
+    RecordCipher::new(key, identity_id, peer_id, format)?.encode(index, message)
 }
 
 pub(crate) fn read_records(

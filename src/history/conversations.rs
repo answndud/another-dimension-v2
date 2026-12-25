@@ -242,8 +242,9 @@ impl History {
         let mut summaries = Vec::with_capacity(peers.len());
         for peer_id in peers {
             // The stamp is taken under the same lock that fixes the reader's length.
-            let (mut reader, stamp) =
-                Self::locked_reader(identity, &peer_id, |reader| log_stamp(&reader.file))?;
+            let (mut reader, stamp) = Self::locked_reader(identity, &peer_id, |reader| {
+                log_stamp(reader.file.get_ref())
+            })?;
             let format = reader.format;
             let mut found = None;
             if let (Some(old), Some(stamp)) = (known.get(&peer_id), stamp) {
