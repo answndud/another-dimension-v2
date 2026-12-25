@@ -8,7 +8,7 @@ cargo test --locked -- --ignored --skip live_relay --skip manual_   # 느린 스
 node --test web/reprotect-ui.test.cjs   # 프런트엔드 (가짜 DOM)
 ```
 
-CI의 `ci.yml`이 push마다 포맷·clippy·`cargo test`·JS 테스트를 돌리고, `weekly.yml`이 주 1회 `cargo audit`와 느린 테스트를 돌립니다.
+CI의 `ci.yml`이 main에 push할 때마다 Linux에서 포맷·clippy·`cargo test`·JS 테스트를 돌리고, `weekly.yml`이 주 1회 `cargo audit`(Linux)와 느린 테스트(macOS)를 돌립니다. macOS 실행기는 배정에 15분 넘게 걸릴 때가 있어 push 검사에서 뺐습니다. 그래서 일반 테스트는 macOS에서 자동으로 돌지 않습니다.
 
 ## 종류
 

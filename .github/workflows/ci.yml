@@ -1,7 +1,8 @@
 name: CI
 
-# Fast checks on every code change. Slow stress tests and dependency advisories
-# run on a schedule in weekly.yml.
+# Fast checks on every code change. They run on Linux because GitHub's macOS
+# runners can take 15 minutes or more to become available. The slow tests on
+# macOS and the dependency advisories run on a schedule in weekly.yml.
 on:
   push:
     branches: [main]
@@ -25,8 +26,8 @@ jobs:
   # Lint and tests do not depend on each other, so they run in parallel.
   lint:
     name: Format and clippy
-    runs-on: macos-latest
-    timeout-minutes: 15
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
       # The Rust toolchain is pinned so a new compiler or clippy release cannot
@@ -40,8 +41,12 @@ jobs:
 
   test:
     name: Tests
-    runs-on: macos-latest
-    timeout-minutes: 15
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      # Unoptimized cryptography makes the tests take four times as long.
+      # Overflow checks and debug assertions stay on.
+      CARGO_PROFILE_TEST_OPT_LEVEL: 1
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.96.0
