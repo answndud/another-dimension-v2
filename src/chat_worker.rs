@@ -277,15 +277,29 @@ pub(crate) fn read_chat_history_page(
     }
     if result.len() < limit && cursor.saturating_add(result.len()) < expected_count {
         let mut reader = history::History::reader_for_identity_copy(identity, peer_id)?;
-        for _ in 0..cursor.saturating_add(result.len()) {
-            if reader.next_record()?.is_none() {
-                break;
+        let position = cursor.saturating_add(result.len());
+        // The cached reader cannot see past the length it captured. Continue from where
+        // it stopped instead of decrypting the whole log again after every new message.
+        if !state
+            .as_ref()
+            .is_some_and(|page| reader.resume_after(&page.reader, position as u64))
+        {
+            for _ in 0..position {
+                if reader.next_record()?.is_none() {
+                    break;
+                }
             }
         }
         while result.len() < limit {
-            match reader.next_record()? {
-                Some(message) => result.push(message),
-                None => break,
+            match reader.next_record() {
+                Ok(Some(message)) => result.push(message),
+                Ok(None) => break,
+                Err(error) => {
+                    // Do not resume from the same point again: the next request
+                    // authenticates the log from its start.
+                    *state = None;
+                    return Err(error);
+                }
             }
         }
         if let Some(page) = state.as_mut() {
