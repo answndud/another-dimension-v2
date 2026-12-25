@@ -84,6 +84,86 @@ fn read_to_end(reader: &mut HistoryReader, mut last: Option<u64>) -> io::Result<
 }
 
 impl History {
+    /// Re-encrypts every conversation of `source`, with its linked keys, into the
+    /// directory of `replacement`.
+    ///
+    /// The directory must be new and not yet read by anything: the caller removes it on
+    /// error and makes `replacement` current only after this returns. That is why no
+    /// conversation is registered or anchored on its own. Each log is written and
+    /// synced once, then the index and the anchor file are written once for all of them;
+    /// doing it per conversation rewrote both files, and synced them, every time.
+    pub(crate) fn copy_to_new_identity(
+        source: &Identity,
+        replacement: &Identity,
+    ) -> io::Result<()> {
+        let mut peers = Self::known_peer_ids(source)?;
+        let mut seen = HashSet::new();
+        peers.retain(|peer_id| seen.insert(peer_id.clone()));
+        if peers.is_empty() {
+            return Ok(());
+        }
+        let identity_id = replacement.public_id();
+        let key = replacement.storage_key();
+        let index_key = derive_index_key(&key);
+        let directory = data_directory()?.join(&identity_id);
+        let mut anchors = Vec::with_capacity(peers.len());
+        for peer_id in &peers {
+            // Read one record at a time, so memory does not grow with the history. The
+            // source is only read: an incomplete record is reported, never repaired.
+            let mut reader = Self::reader_for_identity_copy(source, peer_id)?;
+            let file = crate::fsutil::private_options()
+                .create_new(true)
+                .write(true)
+                .open(directory.join(format!(
+                    "{}.adlog",
+                    opaque_conversation_name(&index_key, peer_id)
+                )))?;
+            set_private_file(&file)?;
+            let mut output = io::BufWriter::new(file);
+            let format = write_log_header(&mut output)?;
+            let mut records = 0_u64;
+            loop {
+                match reader.next_record() {
+                    Ok(Some(message)) => {
+                        output.write_all(&encode_record(
+                            &key,
+                            &identity_id,
+                            peer_id,
+                            records,
+                            &format,
+                            &message,
+                        )?)?;
+                        records = records
+                            .checked_add(1)
+                            .ok_or_else(|| invalid_data("history record index overflow"))?;
+                    }
+                    Ok(None) => break,
+                    Err(_) if reader.was_truncated() => {
+                        return Err(invalid_data("source history has an incomplete record"));
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            output.flush()?;
+            output.get_ref().sync_all()?;
+            if let LogFormat::V3 { generation } = format {
+                anchors.push((
+                    peer_id.as_str(),
+                    crate::anchor::Anchor {
+                        generation,
+                        records,
+                        pending: None,
+                    },
+                ));
+            }
+            copy_linked_keys_to(source, replacement, peer_id)?;
+        }
+        // Both renames sync the directory, which also makes the new log files' entries
+        // durable.
+        write_index(replacement, &identity_id, &directory, &peers)?;
+        crate::anchor::store_new(&key, &identity_id, &directory, &anchors)
+    }
+
     pub(crate) fn estimate_transfer(
         identity: &Identity,
         peer_id: &str,

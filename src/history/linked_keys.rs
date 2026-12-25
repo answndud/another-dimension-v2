@@ -91,6 +91,11 @@ pub(crate) fn copy_linked_keys_to(
             "replacement identity lineage does not contain a linked key",
         ));
     }
+    // A missing store reads as empty, so a conversation without links needs no file
+    // (and none of the two syncs that writing one costs).
+    if links.0.is_empty() && links.1.is_empty() {
+        return Ok(());
+    }
     write_linked_keys(replacement, peer_id, &links)
 }
 

@@ -4467,3 +4467,218 @@ fn a_dropped_identity_leaves_no_remembered_listing_behind() {
     super::forget_listed_conversations();
     assert!(!std::sync::Arc::ptr_eq(&before, &super::list_cache()));
 }
+
+/// The bytes of an ADLOG1 or ADLOG2 log, which this program still reads.
+fn old_format_log(
+    identity: &Identity,
+    peer_id: &str,
+    format: super::LogFormat,
+    messages: &[StoredMessage],
+) -> Vec<u8> {
+    let key = identity.storage_key();
+    let identity_id = identity.public_id();
+    let mut bytes = match format {
+        super::LogFormat::V1 => super::LEGACY_MAGIC.to_vec(),
+        _ => super::PREVIOUS_MAGIC.to_vec(),
+    };
+    for (index, message) in messages.iter().enumerate() {
+        let mut plain = super::encode_history_plain(message).unwrap().to_vec();
+        if format == super::LogFormat::V1 {
+            plain.pop(); // ADLOG1 has no proof marker.
+        }
+        let nonce = super::random_nonce().unwrap();
+        let encrypted = ChaCha20Poly1305::new_from_slice(key.as_ref())
+            .unwrap()
+            .encrypt(
+                Nonce::from_slice(&nonce),
+                Payload {
+                    msg: &plain,
+                    aad: &super::associated_data(&identity_id, peer_id, index as u64, &format),
+                },
+            )
+            .unwrap();
+        bytes.extend_from_slice(&((nonce.len() + encrypted.len()) as u32).to_be_bytes());
+        bytes.extend_from_slice(&nonce);
+        bytes.extend_from_slice(&encrypted);
+    }
+    bytes
+}
+
+fn log_path(identity: &Identity, peer_id: &str) -> PathBuf {
+    let index_key = super::derive_index_key(&identity.storage_key());
+    super::data_directory()
+        .unwrap()
+        .join(identity.public_id())
+        .join(format!(
+            "{}.adlog",
+            super::opaque_conversation_name(&index_key, peer_id)
+        ))
+}
+
+fn known_contacts(identity: &Identity) -> Vec<([u8; 32], [u8; 32])> {
+    let directory = crate::contacts::directory_for(identity).unwrap();
+    crate::contacts::list_known(&directory, identity)
+        .unwrap()
+        .iter()
+        .map(|contact| (contact.peer_key, *contact.rendezvous_secret))
+        .collect()
+}
+
+#[test]
+fn identity_replacement_copies_everything_with_one_index_and_anchor_write() {
+    let _data = IsolatedData::new();
+    let (old, _) = Identity::create().unwrap();
+    let (replacement, _) = Identity::create().unwrap();
+    let peers: Vec<_> = (0..6)
+        .map(|_| Identity::create().unwrap().0.public_id())
+        .collect();
+    for (number, peer) in peers.iter().enumerate() {
+        let (mut history, _, _) = History::open(&old, peer).unwrap();
+        // The first conversation stays empty.
+        for time in 0..number as u64 * 3 {
+            let mut entry =
+                super::sign_message(&old, peer, time, format!("m{number}-{time}")).unwrap();
+            if time % 3 == 0 {
+                entry.proof = None;
+                entry.sender = MessageSender::Other;
+            }
+            history.append(&entry).unwrap();
+        }
+    }
+    // Conversations still in the older formats.
+    for (peer, format) in [
+        (&peers[4], super::LogFormat::V1),
+        (&peers[5], super::LogFormat::V2),
+    ] {
+        let entries = [message(1, "old one"), message(2, "old two")];
+        std::fs::write(
+            log_path(&old, peer),
+            old_format_log(&old, peer, format, &entries),
+        )
+        .unwrap();
+    }
+    let mut links = (HashSet::new(), HashSet::new());
+    links.1.insert("7b".repeat(32));
+    super::write_linked_keys(&old, &peers[1], &links).unwrap();
+    let contact_directory = crate::contacts::directory_for(&old).unwrap();
+    for (number, peer) in peers.iter().take(3).enumerate() {
+        crate::contacts::save(
+            &contact_directory,
+            &old,
+            &crate::contacts::VerifiedContact {
+                peer_key: super::decode_peer_id(peer).unwrap(),
+                rendezvous_secret: zeroize::Zeroizing::new([number as u8 + 1; 32]),
+            },
+        )
+        .unwrap();
+    }
+    let sources: Vec<_> = peers
+        .iter()
+        .map(|peer| std::fs::read(log_path(&old, peer)).unwrap())
+        .collect();
+
+    super::TEST_INDEX_WRITES.with(|count| count.set(0));
+    crate::anchor::TEST_WRITES.with(|count| count.set(0));
+    old.copy_local_data_to(&replacement).unwrap();
+    super::TEST_INDEX_WRITES.with(|count| assert_eq!(count.get(), 1));
+    crate::anchor::TEST_WRITES.with(|count| assert_eq!(count.get(), 1));
+
+    assert_eq!(History::known_peer_ids(&replacement).unwrap(), peers);
+    assert_eq!(known_contacts(&replacement), known_contacts(&old));
+    assert_eq!(known_contacts(&replacement).len(), 3);
+    let directory = super::data_directory()
+        .unwrap()
+        .join(replacement.public_id());
+    for (number, peer) in peers.iter().enumerate() {
+        assert_eq!(
+            std::fs::read(log_path(&old, peer)).unwrap(),
+            sources[number]
+        );
+        let expected = History::read_for_identity_copy(&old, peer).unwrap();
+        assert_eq!(
+            History::read_for_identity_copy(&replacement, peer).unwrap(),
+            expected
+        );
+        assert_eq!(
+            super::read_linked_keys(&replacement, peer).unwrap(),
+            super::read_linked_keys(&old, peer).unwrap()
+        );
+        assert_eq!(
+            super::linked_key_path(&replacement, peer).unwrap().exists(),
+            number == 1
+        );
+        let anchor = crate::anchor::load(
+            &replacement.storage_key(),
+            &replacement.public_id(),
+            &directory,
+            peer,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(anchor.records, expected.0.len() as u64);
+        let (mut history, count, recovered) = History::open_for_chat(&replacement, peer).unwrap();
+        assert_eq!((count, recovered), (expected.0.len(), false));
+        assert_eq!(history.acknowledge_integrity_warning(), None);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut pending = vec![directory];
+        while let Some(path) = pending.pop() {
+            let metadata = std::fs::metadata(&path).unwrap();
+            let expected = if metadata.is_dir() { 0o700 } else { 0o600 };
+            assert_eq!(metadata.permissions().mode() & 0o777, expected, "{path:?}");
+            if metadata.is_dir() {
+                for entry in std::fs::read_dir(&path).unwrap() {
+                    pending.push(entry.unwrap().path());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn failed_identity_replacement_leaves_the_source_usable_and_can_be_retried() {
+    let _data = IsolatedData::new();
+    let (old, _) = Identity::create().unwrap();
+    let peers = ["5a".repeat(32), "5b".repeat(32)];
+    for peer in &peers {
+        let (mut history, _, _) = History::open(&old, peer).unwrap();
+        history.append(&message(1, "kept")).unwrap();
+        history.append(&message(2, "also kept")).unwrap();
+    }
+    let path = log_path(&old, &peers[1]);
+    let complete = std::fs::read(&path).unwrap();
+
+    let fails = |expected: &str| {
+        let (replacement, _) = Identity::create().unwrap();
+        let error = old.copy_local_data_to(&replacement).unwrap_err();
+        assert!(error.to_string().contains(expected), "{error}");
+        assert!(!super::data_directory()
+            .unwrap()
+            .join(replacement.public_id())
+            .exists());
+    };
+    // The second conversation fails after the first was already copied.
+    let torn = &complete[..complete.len() - 3];
+    std::fs::write(&path, torn).unwrap();
+    fails("source history has an incomplete record");
+    assert_eq!(std::fs::read(&path).unwrap(), torn);
+    let mut tampered = complete.clone();
+    *tampered.last_mut().unwrap() ^= 1;
+    std::fs::write(&path, tampered).unwrap();
+    fails("history authentication failed");
+    std::fs::write(&path, &complete).unwrap();
+    super::TEST_FAILURES.with(|flags| flags.set(super::FAIL_INDEX_WRITE));
+    fails("injected history index write failure");
+    super::TEST_FAILURES.with(|flags| flags.set(0));
+
+    let (replacement, _) = Identity::create().unwrap();
+    old.copy_local_data_to(&replacement).unwrap();
+    for peer in &peers {
+        assert_eq!(
+            History::read_for_identity_copy(&replacement, peer).unwrap(),
+            History::read_for_identity_copy(&old, peer).unwrap()
+        );
+    }
+}

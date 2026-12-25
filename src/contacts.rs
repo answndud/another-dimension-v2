@@ -86,7 +86,7 @@ fn filename(identity: &Identity, peer: &[u8; 32]) -> String {
 }
 
 pub fn save(directory: &Path, identity: &Identity, contact: &VerifiedContact) -> io::Result<()> {
-    save_inner(directory, identity, contact, false)
+    save_inner(directory, identity, contact, false, true)
 }
 
 /// Replace the previous relationship only after a fresh mutual user check.
@@ -95,7 +95,24 @@ pub fn save_after_confirmation(
     identity: &Identity,
     contact: &VerifiedContact,
 ) -> io::Result<()> {
-    save_inner(directory, identity, contact, true)
+    save_inner(directory, identity, contact, true, true)
+}
+
+/// Saves records into a directory that nothing reads until this returns, syncing each
+/// record as usual but the directory only once, after the last one.
+pub(crate) fn save_to_new_directory(
+    directory: &Path,
+    identity: &Identity,
+    contacts: &[VerifiedContact],
+) -> io::Result<()> {
+    for contact in contacts {
+        save_inner(directory, identity, contact, false, false)?;
+    }
+    if let Some(contact) = contacts.first() {
+        let name = filename(identity, &contact.peer_key);
+        crate::fsutil::sync_parent(directory.join(format!("{name}.peer")));
+    }
+    Ok(())
 }
 
 fn save_inner(
@@ -103,6 +120,7 @@ fn save_inner(
     identity: &Identity,
     contact: &VerifiedContact,
     replace_confirmed: bool,
+    sync_directory: bool,
 ) -> io::Result<()> {
     let _guard = CONTACT_WRITE_LOCK
         .lock()
@@ -176,7 +194,9 @@ fn save_inner(
         } else {
             // A hard link avoids overwriting a concurrent writer.
             fs::hard_link(&temporary, &path)?;
-            crate::fsutil::sync_parent(&path);
+            if sync_directory {
+                crate::fsutil::sync_parent(&path);
+            }
         }
         Ok(())
     })();

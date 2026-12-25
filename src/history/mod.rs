@@ -131,6 +131,7 @@ thread_local! {
     static TEST_DATA_DIRECTORY: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
     static TEST_FAILURES: std::cell::Cell<u16> = const { std::cell::Cell::new(0) };
     static TEST_DECRYPTED_RECORDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static TEST_INDEX_WRITES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
