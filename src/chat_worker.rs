@@ -477,7 +477,7 @@ pub(crate) type ConnectedChat = (
     String,
 );
 
-// TODO(PLAN 3.1): pass a config struct when the chat worker moves to its own module.
+// TODO(TRACK 3.1): pass a config struct when the chat worker moves to its own module.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_chat_worker(
     operation: Arc<ChatOperation>,

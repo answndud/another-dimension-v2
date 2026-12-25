@@ -188,7 +188,7 @@ pub(crate) fn append_pending_restore_messages(
 }
 
 // The rejected entry is handed back to the caller, so the Err variant is large.
-// TODO(PLAN 3.1): revisit (e.g. Box the entry) when handlers are split into modules.
+// TODO(TRACK 3.1): revisit (e.g. Box the entry) when handlers are split into modules.
 #[allow(clippy::result_large_err)]
 pub(crate) fn queue_message_during_restore_merge(
     messages: &mut VecDeque<history::StoredMessage>,
