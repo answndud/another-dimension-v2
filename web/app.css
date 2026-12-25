@@ -191,10 +191,10 @@ main:has(#chat-view:not([hidden])) { display: flex; flex-direction: column; widt
 #history-restore-status { font-weight: 600; }
 #history-restore-preview { display: grid; max-height: 12rem; gap: var(--space-2); overflow: auto; margin: var(--space-3) 0; padding: var(--space-2); border: 1px solid var(--border-soft); border-radius: var(--radius-control); background: var(--surface); }
 #history-restore-preview .entry { max-width: none; }
-#chat-view #conversation { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; max-height: none; gap: var(--space-3); overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain; margin: 0; padding: var(--space-4) 20px; border: 0; border-radius: 0; background: var(--page); }
+#chat-view #conversation { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; max-height: none; gap: var(--space-3); overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain; overflow-anchor: none; margin: 0; padding: var(--space-4) 20px; border: 0; border-radius: 0; background: var(--page); }
 #chat-view #conversation[hidden] { display: none !important; }
 #chat-view #conversation:empty { background: var(--surface); }
-#chat-view .entry { display: grid; width: fit-content; max-width: min(75%, 680px); min-width: 0; gap: var(--space-2); margin: 0; padding: var(--space-3) var(--space-4); border: 1px solid var(--border-soft); border-radius: var(--radius-card); background: var(--surface-muted); overflow-wrap: anywhere; word-break: break-word; white-space: pre-wrap; }
+#chat-view .entry { display: flex; flex-direction: column; width: fit-content; max-width: min(75%, 680px); min-width: 0; gap: var(--space-2); margin: 0; padding: var(--space-3) var(--space-4); border: 1px solid var(--border-soft); border-radius: var(--radius-card); background: var(--surface-muted); overflow-wrap: anywhere; word-break: break-word; white-space: pre-wrap; }
 #chat-view .entry.group-start { margin-top: var(--space-2); }
 #chat-view .entry.group-continuation { margin-top: calc(-1 * var(--space-2)); }
 #chat-view .entry.mine { align-self: flex-end; margin-left: auto; border-color: var(--border); background: var(--surface); color: var(--text); }

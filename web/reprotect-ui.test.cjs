@@ -74,10 +74,19 @@ function createHarness(options = {}) {
         contains(node) { return (this.containsNodes || []).includes(node); },
         querySelector(selector) { return element(`${selector} inside ${selector}`); },
         querySelectorAll() { return []; },
-        replaceChildren(...children) { this.children = children; },
-        append(...children) { this.children.push(...children); },
-        appendChild(child) { this.children.push(child); return child; },
-        focus() { this.focused = true; this.focusCalls = (this.focusCalls || 0) + 1; document.activeElement = this; }, click() {}, remove() {}, setAttribute(name, value) { (this.attributes ||= {})[name] = String(value); }, getAttribute(name) { return this.attributes && name in this.attributes ? this.attributes[name] : null; },
+        adopt(children) { for (const child of children) if (typeof child === 'object') child.parent = this; return children; },
+        replaceChildren(...children) { this.children = this.adopt(children); },
+        append(...children) { this.children.push(...this.adopt(children)); },
+        prepend(...children) { this.children.unshift(...this.adopt(children)); },
+        before(...nodes) { this.parent.children.splice(this.parent.children.indexOf(this), 0, ...this.parent.adopt(nodes)); },
+        appendChild(child) { this.append(child); return child; },
+        focus() { this.focused = true; this.focusCalls = (this.focusCalls || 0) + 1; document.activeElement = this; }, click() {},
+        remove() {
+          const index = this.parent?.children.indexOf(this) ?? -1;
+          if (index >= 0) this.parent.children.splice(index, 1);
+          this.parent = null;
+        },
+        setAttribute(name, value) { (this.attributes ||= {})[name] = String(value); }, getAttribute(name) { return this.attributes && name in this.attributes ? this.attributes[name] : null; },
         requestSubmit() {
           this.requestSubmitCalls = (this.requestSubmitCalls || 0) + 1;
           if (this.listeners.submit) return this.listeners.submit({ preventDefault() {} });
@@ -3384,4 +3393,188 @@ test('a lost-message notice in the history list is not marked as unsigned', () =
   const cards = h.element('#history-messages').children.slice(0, 2);
   const marks = cards.map((card) => card.children.filter((child) => child.className === 'unsigned-note').length);
   assert.deepEqual(marks, [0, 1]);
+});
+
+// A chat with a stored history, served in the pages of at most 256 that the server uses.
+function createTranscript(total) {
+  const h = createHarness();
+  h.evaluate("identityId.textContent = 'identity-A'; token = 'session-A'; operationId = 'operation-A'; chatView.hidden = false");
+  const conversation = h.element('#conversation');
+  conversation.clientHeight = 200;
+  Object.defineProperty(conversation, 'scrollHeight', { get() { return this.children.length * 10; } });
+  conversation.scrollTop = 0;
+  const transcript = {
+    h, conversation, total,
+    day: new Date(2026, 0, 1, 12).getTime() / 1000,
+    answered: new Set(),
+    pending: () => h.requests.filter((item) => item.path === '/api/chat/messages' && !transcript.answered.has(item)),
+    starts: () => h.requests.filter((item) => item.path === '/api/chat/messages').map((item) => Number(item.init.body.split('\n')[1])),
+    page: (start) => Array.from({ length: Math.max(0, Math.min(256, transcript.total - start)) },
+      (_, i) => ({ sender: '상대', time: transcript.day, text: `message ${start + i}` })),
+    async answer(status = 200) {
+      const request = await waitForRequest(() => transcript.pending()[0]);
+      transcript.answered.add(request);
+      request.resolve(response(JSON.stringify(transcript.page(Number(request.init.body.split('\n')[1]))), status));
+      await new Promise((resolve) => setImmediate(resolve));
+    },
+    // The indices of the rendered messages, checked to be one unbroken run.
+    shown() {
+      const indices = conversation.children.filter((node) => node.className.startsWith('entry'))
+        .map((card) => Number(card.children[1].children[0].textContent.split(' ')[1]));
+      indices.forEach((index, i) => assert.equal(index, indices[0] + i, 'no gaps or repeats'));
+      return [indices[0], indices.at(-1), indices.length];
+    },
+    async open() {
+      h.evaluate(`updateChatView({ phase: 'connected', messageCount: ${transcript.total}, messageEpoch: 1 })`);
+      const loading = transcript.load();
+      await transcript.answer();
+      await loading;
+    },
+    load: () => h.evaluate(`loadLatestMessages(${transcript.total}, () => true)`),
+    async scrollTo(top) {
+      conversation.scrollTop = top;
+      const loading = conversation.listeners.scroll();
+      await transcript.answer();
+      await loading;
+    },
+    bottom: () => conversation.scrollHeight - conversation.clientHeight,
+  };
+  return transcript;
+}
+
+test('actual UI: a long chat opens at its newest page', async () => {
+  const chat = createTranscript(10000);
+  await chat.open();
+  assert.deepEqual(chat.starts(), [9744], 'one page, not forty');
+  assert.deepEqual(chat.shown(), [9744, 9999, 256]);
+  assert.equal(chat.conversation.scrollTop, chat.conversation.scrollHeight);
+
+  const short = createTranscript(3);
+  await short.open();
+  assert.deepEqual(short.starts(), [0]);
+  assert.deepEqual(short.shown(), [0, 2, 3]);
+});
+
+test('actual UI: scrolling through a long chat keeps a bounded, unbroken window', async () => {
+  const chat = createTranscript(2000);
+  await chat.open();
+  await chat.scrollTo(0);
+  assert.deepEqual(chat.shown(), [1488, 1999, 512]);
+  assert.equal(chat.conversation.scrollTop, 2560, 'the reader stays on the same message');
+  assert.equal(chat.conversation.attributes['aria-live'], 'off', 'old messages are not announced');
+  await chat.scrollTo(0);
+  assert.deepEqual(chat.shown(), [1232, 1743, 512]);
+
+  // New messages neither move a reader of old ones nor get lost.
+  chat.total = 2003;
+  const top = chat.conversation.scrollTop;
+  await chat.load();
+  assert.equal(chat.pending().length, 0);
+  assert.equal(chat.conversation.scrollTop, top);
+  chat.h.evaluate(`latestChatSnapshot.messageCount = ${chat.total}`);
+
+  // Reading downwards continues where the window ends instead of skipping to the end.
+  await chat.scrollTo(chat.bottom());
+  assert.deepEqual(chat.shown(), [1488, 1999, 512]);
+  assert.ok(chat.conversation.scrollTop < chat.bottom() - 80, 'the newer page is below the reader');
+  await chat.scrollTo(chat.bottom());
+  assert.deepEqual(chat.shown(), [1491, 2002, 512]);
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.equal(chat.conversation.attributes['aria-live'], 'polite');
+});
+
+test('actual UI: End and sending return a reader of old messages to the newest', async () => {
+  for (const act of ['End', 'send']) {
+    const chat = createTranscript(5000);
+    await chat.open();
+    for (let i = 0; i < 3; i += 1) await chat.scrollTo(0);
+    let sending;
+    if (act === 'End') {
+      chat.conversation.listeners.keydown({ key: 'End', preventDefault() {} });
+    } else {
+      inputChat(chat.h, 'hello');
+      sending = submitChat(chat.h);
+      (await waitForRequest(() => chat.h.requestFor('/api/chat/send'))).resolve(response('ok'));
+    }
+    await chat.answer();
+    await sending;
+    assert.deepEqual(chat.shown(), [4744, 4999, 256], act);
+    assert.equal(chat.conversation.scrollTop, chat.conversation.scrollHeight);
+  }
+});
+
+test('actual UI: End wins over an older page that is still on its way', async () => {
+  const chat = createTranscript(5000);
+  await chat.open();
+  for (let i = 0; i < 2; i += 1) await chat.scrollTo(0);
+  chat.conversation.scrollTop = 0;
+  const older = chat.conversation.listeners.scroll();
+  chat.conversation.listeners.keydown({ key: 'End', preventDefault() {} });
+  await chat.answer();
+  await older;
+  await chat.answer();
+  assert.deepEqual(chat.shown(), [4744, 4999, 256]);
+});
+
+test('actual UI: a date divider is added where an older page meets the window', async () => {
+  const chat = createTranscript(300);
+  chat.page = (start) => Array.from({ length: Math.min(256, 300 - start) }, (_, i) => ({
+    sender: '상대', time: start + i < 44 ? chat.day : chat.day + 86400, text: `message ${start + i}`,
+  }));
+  await chat.open();
+  assert.equal(chat.conversation.children[0].className, 'entry group-start');
+  await chat.scrollTo(0);
+  const nodes = chat.conversation.children;
+  assert.equal(nodes.length, 301);
+  assert.equal(nodes[44].className, 'message-date-divider');
+  assert.equal(nodes[45].className, 'entry group-start');
+});
+
+test('actual UI: a page fetched for a cleared transcript is dropped and does not block the next', async () => {
+  const chat = createTranscript(1000);
+  await chat.open();
+  chat.conversation.scrollTop = 0;
+  const stale = chat.conversation.listeners.scroll();
+  const staleRequest = chat.pending()[0];
+  chat.answered.add(staleRequest);
+
+  chat.h.evaluate("updateChatView({ phase: 'connected', messageCount: 10, messageEpoch: 2 })");
+  chat.total = 10;
+  const loading = chat.load();
+  await chat.answer();
+  await loading;
+  staleRequest.resolve(response(JSON.stringify([{ sender: '상대', time: chat.day, text: 'message 999' }])));
+  await stale;
+  assert.deepEqual(chat.shown(), [0, 9, 10]);
+});
+
+test('actual UI: the last messages of an ended chat load, also after a failed fetch', async () => {
+  const chat = createTranscript(11);
+  const polling = chat.h.evaluate('pollChat()');
+  const status = () => chat.h.requestFor('/api/chat/status');
+  const ended = response(JSON.stringify({ phase: 'disconnected', messageCount: 11, messageEpoch: 1 }));
+  status().resolve(ended);
+  await chat.answer(503);
+  await polling;
+  const first = status();
+  await new Promise((resolve) => setTimeout(resolve, 400));
+  assert.notEqual(status(), first, 'a failed fetch is polled again');
+  status().resolve(ended);
+  await chat.answer();
+  assert.deepEqual(chat.shown(), [0, 10, 11]);
+  assert.equal(chat.conversation.hidden, false);
+  const last = status();
+  await new Promise((resolve) => setTimeout(resolve, 400));
+  assert.equal(status(), last, 'polling stops once they are shown');
+});
+
+test('actual UI: entries missing from the history do not leave the chat empty', async () => {
+  const chat = createTranscript(10);
+  chat.h.evaluate("updateChatView({ phase: 'connected', messageCount: 600, messageEpoch: 1 })");
+  const loading = chat.h.evaluate('loadLatestMessages(600, () => true)');
+  await chat.answer();
+  await chat.answer();
+  await chat.answer();
+  await loading;
+  assert.deepEqual(chat.shown(), [0, 9, 10]);
 });
