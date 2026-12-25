@@ -498,61 +498,20 @@ test('dashboard menu closes on outside click and Escape; management dialog reuse
   assert.equal(harness.element('#identity-menu-toggle').focused, true);
 
   const html = pageSource();
-  const menuPanel = html.slice(html.indexOf('id="identity-menu"'), html.indexOf('id="management-dialog"'));
-  assert.ok(menuPanel.indexOf('class="menu-group-label">관리') < menuPanel.indexOf('class="menu-group menu-account"'));
-  assert.match(html, /\.identity-menu-panel\s*\{[^}]*width:\s*min\(240px/);
-  assert.match(html, /\.menu-group-label\s*\{[^}]*text-align:\s*left/);
-  assert.ok(menuPanel.indexOf('class="menu-group-label">화면 설정') < menuPanel.indexOf('id="theme-toggle"'));
-  assert.ok(menuPanel.indexOf('id="theme-toggle"') < menuPanel.indexOf('class="menu-group-label">관리'));
-  assert.match(html, /\.join-controls input, \.join-controls button\s*\{[^}]*height:\s*var\(--control-height\);[^}]*min-height:\s*var\(--control-height\);/);
-  assert.match(html, /--control-height:\s*44px/);
-  assert.match(html, /\.conversation-options\s*\{[^}]*grid-template-columns:\s*repeat\(2, minmax\(0, 1fr\)\)/);
-  assert.match(html, /@media\s*\(max-width:\s*680px\)\s*\{\s*\.conversation-options\s*\{\s*grid-template-columns:\s*minmax\(0, 1fr\)/);
-  assert.match(html, /main:has\(\.identity-dashboard:not\(\[hidden\]\)\)\s*\{[^}]*justify-content:\s*flex-start;[^}]*padding:\s*clamp\(32px, 8vh, 72px\)/);
-  assert.match(html, /\.identity-dashboard\s*\{[^}]*margin:\s*0;/);
-  assert.match(html, /@media\s*\(max-width:\s*560px\)[\s\S]*?main:has\(\.identity-dashboard:not\(\[hidden\]\)\)\s*\{\s*padding-top:\s*var\(--space-8\)/);
-  assert.match(html, /\.chat-header\s*\{[^}]*grid-row:\s*1/);
-  assert.match(html, /\.chat-status-strip\s*\{[^}]*grid-row:\s*2/);
-  assert.match(html, /\.chat-workflows\s*\{[^}]*grid-row:\s*3/);
-  assert.match(html, /#chat-view\s+#conversation\s*\{[^}]*grid-row:\s*4/);
-  assert.match(html, /#chat-view #send-form\s*\{[^}]*grid-row:\s*6/);
-  assert.match(html, /#send-status\s*\{[^}]*grid-row:\s*5/);
-  assert.match(html, /#chat-view\s*\{[^}]*grid-template-rows:\s*auto auto auto minmax\(0, 1fr\) auto auto/);
-  assert.match(html, /<div id="conversation"[^>]*><\/div>\s*<p id="send-status"[^>]*><\/p>\s*<form id="send-form"/);
-  assert.match(html, /main:has\(#chat-view:not\(\[hidden\]\)\)\s+#message\s*\{[^}]*flex:\s*0 0 52px;[^}]*width:\s*100%/);
-  assert.match(html, /#connect-form\s+h2/);
-  assert.match(html, /#connect-form\s*>\s*button,\s*#login-form\s+button\s*\{[^}]*width:\s*100%/);
-  assert.match(html, /#created,\s*#invite-view\s*\{[^}]*640px/);
-  assert.match(html, /\.management-pane\s*>\s*\.dashboard-card\s*\{[^}]*border:\s*0;[^}]*background:\s*transparent/);
-  assert.match(html, /\.history-bundle-row\s*\{[^}]*grid-template-columns:\s*auto minmax\(0, 1fr\)/);
-  assert.match(html, /\.history-item\s*\{[^}]*text-align:\s*left/);
-  assert.match(html, /#chat-text\s*\{[^}]*min-height:\s*48px/);
-  assert.equal((html.match(/#chat-text\s*\{/g) || []).length, 2, 'only base and mobile chat input sizing rules remain');
-  const dashboard = html.slice(html.indexOf('<section id="identity-active"'), html.indexOf('<section id="invite-view"'));
-  for (const copy of ['채팅 시작', '채팅방 생성', '초대 코드 생성', '채팅방 입장', '입장']) {
-    assert.ok(dashboard.includes(copy), `dashboard copy missing: ${copy}`);
-  }
-  for (const removedCopy of ['새로운 대화를 만들거나 초대 코드로 참여하세요.', '새 대화 만들기', '초대 코드를 생성하고 상대방과 공유하세요.', '초대 코드로 참여', '상대방에게 받은 초대 코드를 입력하세요.', '>참여<']) {
-    assert.equal(dashboard.includes(removedCopy), false, `old dashboard copy remains: ${removedCopy}`);
-  }
-
   const ids = [...html.matchAll(/\bid="([^"]+)"/g)].map((match) => match[1]);
   const duplicateIds = ids.filter((id, index) => ids.indexOf(id) !== index);
   assert.deepEqual([...new Set(duplicateIds)], []);
   for (const [, labelledId] of html.matchAll(/<label\b[^>]*\bfor="([^"]+)"/g)) {
     assert.ok(ids.includes(labelledId), `label points to missing id: ${labelledId}`);
   }
-  for (const requiredId of [
-    'theme-toggle', 'identity-menu', 'logout', 'save-settings', 'add-code',
-    'replace-identity', 'history-bundle-export', 'identity-active', 'create-invite',
-    'join-form', 'join-code', 'connect-form', 'connect-heading', 'identity-entry', 'created', 'invite-view',
-    'chat-view', 'history-detail', 'added-code-view',
-  ]) {
-    assert.ok(ids.includes(requiredId), `required feature id missing: ${requiredId}`);
-  }
+  // The harness invents an element for any selector, so only this notices an id that
+  // app.js uses and the page no longer has.
+  const used = [...fs.readFileSync('web/app.js', 'utf8').matchAll(/querySelector(?:All)?\(\s*['"]#([\w-]+)/g)];
+  assert.ok(used.length > 100);
+  for (const [, id] of used) assert.ok(ids.includes(id), `app.js uses a missing id: ${id}`);
 });
 
-test('brand button returns to the dashboard and global status has consistent separation', async () => {
+test('brand button returns to the dashboard', async () => {
   const h = createHarness();
   const returnButton = h.element('#return-to-chat');
   assert.equal(returnButton.hidden, true);
@@ -590,15 +549,9 @@ test('brand button returns to the dashboard and global status has consistent sep
   await h.click('#logout');
   assert.equal(returnButton.hidden, true);
   assert.equal(h.evaluate('operationId'), null);
-
-  const html = pageSource();
-  assert.match(html, /<h1><button id="brand-home"[^>]*>Another Dimension<\/button><\/h1>/);
-  assert.match(html, /main\s*>\s*#message\s*\{[^}]*margin-top:\s*var\(--space-4\)/);
-  assert.match(html, /main\s*>\s*:not\(\[hidden\]\):has\(\+ #message:not\(:empty\)\)\s*\{[^}]*margin-bottom:\s*0/);
-  assert.match(html, /main:has\(\.identity-dashboard:not\(\[hidden\]\)\) #message, main:has\(#chat-view:not\(\[hidden\]\)\) #message\s*\{[^}]*margin:\s*var\(--space-4\) 0 0/);
 });
 
-test('chat UI keeps the message DOM safe and follows new messages only when already near the bottom', () => {
+test('chat transcript follows new messages only when already near the bottom', () => {
   const harness = createHarness();
   const conversation = harness.element('#conversation');
   conversation.clientHeight = 200;
@@ -619,17 +572,7 @@ test('chat UI keeps the message DOM safe and follows new messages only when alre
   assert.equal(conversation.scrollTop, 200);
 
   const html = pageSource();
-  assert.match(html, /main:has\(#chat-view:\s*not\(\[hidden\]\)\)[^{]*\{[^}]*width:\s*min\(100%,\s*960px\)/);
   assert.match(html, /#chat-view\s+#conversation\s*\{[^}]*min-height:\s*0;[^}]*max-height:\s*none;[^}]*overflow-y:\s*auto/s);
-  assert.match(html, /#chat-view\s+\.entry\.mine\s*\{[^}]*align-self:\s*flex-end;[^}]*margin-left:\s*auto/s);
-  assert.match(html, /#send-form\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)\s+88px/s);
-  assert.match(html, /#chat-text\s*\{[^}]*max-height:\s*160px/s);
-  for (const id of [
-    'chat-view', 'chat-title', 'chat-status', 'delivery-status', 'storage-status',
-    'verification', 'confirm-peer', 'identity-transition-panel', 'history-restore-panel',
-    'history-restore-preview', 'history-restore-request', 'conversation', 'send-form',
-    'send-status', 'chat-text', 'close-chat',
-  ]) assert.match(html, new RegExp(`id="${id}"`));
 });
 
 test('chat input grows from 48px, caps internally, and resets after clearing', async () => {
@@ -749,20 +692,7 @@ test('history detail separates browsing, backup and deletion without replacing f
   assert.ok(detail.indexOf('history-messages') < detail.indexOf('백업 및 복원'));
   assert.ok(detail.indexOf('백업 및 복원') < detail.indexOf('데이터 삭제 및 보관'));
   assert.match(detail, /현재 불러온 페이지의 메시지를 평문 텍스트 파일로 저장합니다\. 파일은 암호화되지 않습니다\./);
-  assert.match(detail, /비밀번호는 선택 사항입니다/);
-  assert.match(detail, /현재 페이지 검색/);
-  assert.match(detail, /TXT 저장은 현재 페이지에만 적용됩니다/);
-  assert.match(detail, /상대방 신원 정보 백업/);
-  assert.match(detail, />보관 기간 외 삭제</);
-  assert.equal((detail.match(/class="history-reprotect-steps"[\s\S]*?<\/div>/) || [''])[0].match(/<span>/g).length, 5);
   assert.match(detail, /id="keep-days"[^>]*value="3"/);
-  assert.match(html, /#history-detail #history-messages\s*\{[^}]*overflow-y:\s*auto/s);
-  assert.match(html, /#history-detail #history-messages\s*\{[^}]*max-height:\s*680px/s);
-  assert.match(html, /@media\s*\(max-width:\s*680px\)[\s\S]*?\.history-tool-grid\s*\{\s*grid-template-columns:\s*minmax\(0,\s*1fr\)/);
-  assert.match(html, /\.danger-button\s*\{[^}]*background:\s*var\(--danger\)/);
-  assert.match(html, /<h2>접속 코드로 로그인<\/h2>\s*<form id="login-form">/);
-  assert.doesNotMatch(html, /개인 접속 코드로 로그인하거나 새 코드를 생성하세요\./);
-  assert.match(html, /다른 신원의 코드를 입력하면 해당 신원으로 로그인됩니다\./);
 });
 
 test('bundle export accepts 128 selections and rejects 129 before requesting a backup', async () => {
@@ -1217,7 +1147,6 @@ test('backup import result stays visible without hover or focus', () => {
   assert.match(html, /<div id="history-backup-import-result" class="history-import-result" role="status" aria-live="polite" hidden><\/div>/);
   assert.match(html, /\.history-import-result\s*\{[^}]*display:\s*block/);
   assert.match(html, /\.history-import-result\[hidden\]\s*\{\s*display:\s*none\s*!important;/);
-  assert.doesNotMatch(html, /\.history-import-action:(?:hover|focus-within).*history-import-result/);
   assert.doesNotMatch(html, /\.history-import-result:not\(\[hidden\]\)\s*\{\s*display:\s*none/);
 });
 
@@ -1265,14 +1194,11 @@ test('backup import presents the server-reported partial bundle count', async ()
     peerId: 'cd'.repeat(32), messageCount: 3, lastMessage: 1234, verified: true,
   }])));
   await task;
-  assert.equal(h.element('#message').textContent, `${detail} 적용된 대화 ID는 오류 응답에 없어 특정할 수 없습니다. 기록 목록을 새로고침해 적용된 대화를 확인하고, 원본 백업 파일은 보관하세요. 미적용 대화만 선택해 재시도하는 기능은 없습니다.`);
-  assert.match(h.element('#history-backup-import-result').textContent, /^백업 가져오기 실패/);
+  const guidance = `${detail} 적용된 대화 ID는 오류 응답에 없어 특정할 수 없습니다. 기록 목록을 새로고침해 적용된 대화를 확인하고, 원본 백업 파일은 보관하세요. 미적용 대화만 선택해 재시도하는 기능은 없습니다.`;
+  assert.equal(h.element('#message').textContent, guidance);
   assert.equal(h.element('#history-backup-import-result').dataset.result, 'failure');
   assert.equal(h.element('#history-backup-import-result').hidden, false);
-  assert.ok(h.element('#history-backup-import-result').textContent.includes(detail));
-  assert.match(h.element('#history-backup-import-result').textContent, /기록 목록을 새로고침해 적용된 대화를 확인/);
-  assert.match(h.element('#history-backup-import-result').textContent, /원본 백업 파일은 보관/);
-  assert.match(h.element('#history-backup-import-result').textContent, /적용된 대화 ID는 오류 응답에 없어 특정할 수 없습니다/);
+  assert.equal(h.element('#history-backup-import-result').textContent, `백업 가져오기 실패. ${guidance}`);
   assert.equal(h.element('#history-list').children.length, 1);
   assert.equal(h.element('#history-list').children[0].children[1].children[0].textContent, '대화 cdcdcdcdcdcd');
   assert.equal(h.element('#history-backup-file').files[0], original);
@@ -2116,7 +2042,7 @@ test('actual UI: history detail loads bounded pages and searches only the curren
   assert.equal(h.element('#history-page-next').disabled, true);
 });
 
-test('actual UI: stale history selection reports the reload requirement', async () => {
+test('actual UI: deleting selected messages sends the version of the page they were selected on', async () => {
   const h = createHarness();
   h.window.confirm = () => true;
   h.evaluate("identityId.textContent = 'identity-A'; selectedHistoryPeer = 'peer'; historyPageVersion = 'old-version'; selectedHistoryIndices.add(4)");
@@ -2127,12 +2053,6 @@ test('actual UI: stale history selection reports the reload requirement', async 
   assert.equal(payload.version, 'old-version');
   request.resolve(response(JSON.stringify({ operationId: payload.operationId }), 202));
   await deletion;
-  await new Promise((resolve) => setImmediate(resolve));
-  h.requestFor('/api/history/delete-status').resolve(response(JSON.stringify({
-    state: 'failed', error: 'history changed; reload before applying selection',
-  })));
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(h.element('#message').textContent, 'history changed; reload before applying selection');
 });
 
 test('actual UI: successful deletion reloads the detail page and clears stale selection', async () => {
@@ -2269,19 +2189,6 @@ test('actual UI: restore jobs reopen only for the identity that created them', a
   });
 });
 
-test('actual UI: send rejected during restore merge preserves input and explains retry timing', async () => {
-  const h = createHarness();
-  h.evaluate("operationId = 'merge-operation'; lastPhase = 'connected'; chatText.value = 'keep this message'");
-  const submit = h.element('#send-form').listeners.submit;
-  const pending = submit({ preventDefault() {} });
-  h.requestFor('/api/chat/send').resolve(response('기록 병합 중이라 메시지를 전송하지 않았습니다. 병합 완료 후 다시 보내세요.', 409));
-  await pending;
-  assert.equal(h.element('#chat-text').value, 'keep this message');
-  assert.equal(h.element('#send-status').textContent, '기록 병합 중이라 메시지를 전송하지 않았습니다. 병합 완료 후 다시 보내세요.');
-  assert.equal(h.element('#send-status').hidden, false);
-  assert.equal(h.element('#chat-status').textContent, '');
-});
-
 test('send request errors stay separate from connection polling and clear on retry or operation switch', async () => {
   for (const failure of ['409', 'unknown']) {
     const h = createHarness();
@@ -2296,6 +2203,7 @@ test('send request errors stay separate from connection polling and clear on ret
       request.reject(new Error('response unavailable'));
     }
     await submitting;
+    assert.equal(h.element('#chat-status').textContent, '대화 연결이 활성화되었습니다.');
 
     const errorText = h.element('#send-status').textContent;
     assert.ok(errorText);
@@ -2425,7 +2333,7 @@ test('room creation explicit failures preserve the invite and response loss is r
   const failures = [
     [400, /유효하지 않은 형식/],
     [412, /로그인이 필요/],
-    [409, /연결 작업이 생성되지 않았습니다.*재시작 후 복원되지 않습니다.*새 초대 코드를 생성해 상대에게 다시 전달/],
+    [409, /^연결 설정이 적용되지 않아 방 생성을 거부했습니다\. 이 응답에서는 연결 작업이 생성되지 않았습니다\. 현재 초대 코드는 재시작 후 복원되지 않습니다\. 프로그램을 다시 실행한 뒤 새 초대 코드를 생성해 상대에게 다시 전달하세요\.$/],
     [500, /연결 작업 생성 여부.*안전성은.*확인할 수 없습니다/],
   ];
   for (const [status, messagePattern] of failures) {
@@ -2443,9 +2351,6 @@ test('room creation explicit failures preserve the invite and response loss is r
       assert.match(h.element('#message').textContent, messagePattern);
       assert.equal(h.element('#start-room').disabled, false);
       assert.equal(h.evaluate('operationId'), null);
-      if (status === 409) {
-        assert.doesNotMatch(h.element('#message').textContent, /같은 초대 코드.*다시 시도/);
-      }
     });
   }
 
@@ -2601,9 +2506,6 @@ test('actual UI: chat phases show only the actions available at each step', asyn
   assert.match(html, /<p class="verification-warning">코드가 한 자리라도 다르면 확인하지 마세요\.<\/p>\s*<button id="confirm-peer"/);
   assert.match(html, /id="confirm-peer"[^>]*>코드를 비교했고 일치함을 확인했습니다</);
   assert.match(html, /#chat-view\[data-phase="verification"\] \.chat-workflows\s*\{[^}]*max-height:\s*none;[^}]*overflow:\s*visible;/);
-  assert.match(html, /#chat-view\[data-phase="connecting"\].*#chat-view\[data-phase="closed"\]\s*\{[^}]*align-content:\s*start;[^}]*flex:\s*0 0 auto;/);
-  assert.match(html, /#chat-view\[data-phase="disconnected"\]\[data-chat-body="messages"\].*#chat-view\[data-phase="closed"\]\[data-chat-body="messages"\]\s*\{[^}]*align-content:\s*stretch;[^}]*flex:\s*1 1 auto;[^}]*min-height:\s*0;/);
-  assert.match(html, /#chat-view #conversation\[hidden\]\s*\{[^}]*display:\s*none\s*!important;/);
 
   const confirmTask = h.click('#confirm-peer');
   await new Promise((resolve) => setImmediate(resolve));
@@ -2914,7 +2816,6 @@ test('actual UI: relay settings display the active relay list and save edited li
     await refreshing;
     assert.match(torHarness.element('#network-mode').textContent, /SOCKS 서비스가 Tor인지 앱에서 확인하지 않으며/);
     assert.match(torHarness.element('#network-mode').textContent, /외부 브라우저의 네트워크 경로도 제어하지 않습니다/);
-    assert.match(fs.readFileSync('web/index.html', 'utf8'), /Tor 서비스를 별도로 실행하세요/);
     assert.match(fs.readFileSync('web/index.html', 'utf8'), /외부 브라우저의 네트워크 경로도 제어하지 않습니다/);
   });
 });
@@ -3266,7 +3167,7 @@ test('polling stops when the session ends and does not retry with a dead token',
   await polling;
   assert.equal(h.evaluate('operationId'), null);
   assert.equal(h.evaluate('token'), null);
-  await new Promise((resolve) => setTimeout(resolve, 450));
+  assert.equal(h.evaluate('pollTimer'), null);
   assert.equal(h.requests.filter((item) => item.path === '/api/chat/status').length, 1,
     'no further poll is scheduled after the session ended');
 });

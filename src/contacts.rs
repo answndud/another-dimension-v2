@@ -420,6 +420,12 @@ mod tests {
             *load(&path, &identity, [7; 32]).unwrap().rendezvous_secret,
             [8; 32]
         );
+        // Even under the name the other identity would look for, it does not open.
+        fs::copy(
+            path.join(format!("{}.peer", filename(&identity, &[7; 32]))),
+            path.join(format!("{}.peer", filename(&other, &[7; 32]))),
+        )
+        .unwrap();
         assert!(load(&path, &other, [7; 32]).is_err());
         assert!(save(
             &path,

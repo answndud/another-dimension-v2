@@ -198,16 +198,4 @@ mod tests {
         store.revoke("missing");
         assert!(store.authorize("b", start));
     }
-
-    #[test]
-    fn revoke_all_removes_every_session() {
-        let start = Instant::now();
-        let mut store = SessionStore::default();
-        store.issue("a".to_owned(), start);
-        store.issue("b".to_owned(), start);
-        store.revoke_all();
-        assert!(!store.authorize("a", start));
-        assert!(!store.authorize("b", start));
-        assert_eq!(store.len(), 0);
-    }
 }

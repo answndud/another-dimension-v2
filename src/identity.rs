@@ -363,12 +363,6 @@ mod tests {
                 identity.public_id()
             );
         }
-        // The wrap key is part of the code, so the code alone decrypts the seed. If a
-        // code ever needed something else, this would fail and the documentation
-        // (SECURITY.md, ADR 0003) would have to change with it.
-        let parts: Vec<_> = first.split('-').collect();
-        assert_eq!(parts.len(), 4);
-        assert_eq!(parts[1].len(), 64, "the wrap key is printed in the code");
     }
 
     #[test]

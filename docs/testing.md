@@ -3,7 +3,7 @@
 ## 실행
 
 ```bash
-cargo test --locked           # 전체 (속성 테스트 포함, 약 25초)
+cargo test --locked           # 전체 (속성 테스트 포함, 약 13초)
 cargo test --locked -- --ignored --skip live_relay --skip manual_   # 느린 스트레스 테스트
 node --test web/reprotect-ui.test.cjs   # 프런트엔드 (가짜 DOM)
 ```
@@ -24,12 +24,25 @@ CI의 `ci.yml`이 main에 push할 때마다 Linux에서 포맷·clippy·`cargo t
 ## 속성 테스트가 확인하는 것
 
 - **hex**: 모든 바이트열이 왕복하고, 디코드는 정규 형태(소문자·짝수 길이)만 받으며 임의 문자열에도 패닉하지 않습니다.
-- **채널**: 임의 길이 메시지가 패딩을 거쳐 문서화된 크기 중 하나가 되어 왕복하고, **도착 순서가 어떻게 섞여도** 모든 메시지가 한 번씩 순서대로 전달되며, 봉투의 비트 하나를 뒤집으면 메시지가 전달되지 않고, 임의 바이트는 프레임으로 받아들여지지 않습니다.
+- **채널**: 임의 길이 메시지가 패딩을 거쳐 왕복하고, **도착 순서가 어떻게 섞여도** 모든 메시지가 한 번씩 순서대로 전달되며, 봉투의 비트 하나를 뒤집으면 메시지가 전달되지 않고, 임의 바이트는 프레임으로 받아들여지지 않습니다.
 - **HTTP 요청 머리**: 바이트가 어떻게 쪼개져 도착해도 첫 빈 줄에서 끝나고 결과가 같으며, 한도를 넘으면 거부합니다.
-- **초대 코드·접속 코드·릴레이 URL·설정 파일**: 임의 입력과 유효한 코드의 변형이 패닉하지 않고, 받아들인 값은 정규 형태이며(URL은 정규화가 고정점), 설정은 저장 후 다시 읽어도 같습니다.
+- **초대 코드·접속 코드·릴레이 URL**: 임의 입력과 유효한 코드의 변형이 패닉하지 않고, 받아들인 값은 정규 형태입니다(URL은 정규화가 고정점).
 - **백업**: 변형된 ADBACK(비밀번호 유무), ADBACK7 스트림, ADPACK3 묶음은 항상 거부되고, 거부된 묶음은 대화를 남기지 않습니다.
 
 기본 케이스 수는 테스트마다 정해져 있습니다. `PROPTEST_CASES=20000 cargo test parser_tests`처럼 환경 변수로 늘릴 수 있고, 2026-11-23에 파서 테스트(`parser_tests`)와 hex 테스트를 20,000 케이스로 돌려 실패가 없었습니다(약 1분).
+
+## 좋은 테스트
+
+아래 테스트는 일부러 망가뜨린 코드가 아니라 **실제로 있던 버그**에서 실패한 적이 있습니다. 느려도 지우지 말고, 줄일 때는 그 버그를 되살려 여전히 실패하는지 먼저 확인하세요. 목록은 2026-12-25에 CI 실패 기록과 로컬 작업 기록에서 뽑았습니다. 기록이 남지 않은 실패는 빠져 있을 수 있습니다.
+
+- **확인 대기**: `a_user_who_confirms_much_later_than_the_peer_does_not_make_the_peer_time_out`, `both_users_taking_a_long_time_to_confirm_still_connect`
+- **메시지 손실·순서**: `a_gap_that_fills_in_time_reports_nothing_lost`, `a_hole_that_never_fills_is_reported_as_lost_messages_after_the_delivered_ones`, `lost_publish_path_and_pending_limit_have_explicit_results_without_sequence_gaps`, `relay_frames_buffer_reordering_and_drop_duplicates`
+- **relay와 Tor**: `multi_relay_handshake_session_failover_and_reconnect_use_shared_paths`, `every_socks_connection_uses_credentials_of_its_own`, `socks_connection_offers_username_authentication_so_tor_can_isolate_circuits`, `a_ready_request_with_an_oversized_nonce_does_not_end_the_rendezvous`
+- **백업**: `forged_password_only_backup_is_not_imported_by_default`, `a_legacy_backup_that_is_not_a_regular_file_is_refused_before_it_is_read`, `restore_staging_holds_a_signed_message_of_the_largest_accepted_size`
+- **기록 되돌림 탐지**: `a_cut_log_is_still_reported_after_the_identity_was_replaced`, `an_old_copy_of_a_log_is_still_reported_after_the_identity_was_replaced`, `an_unreadable_anchor_does_not_stop_a_replacement_and_is_still_reported`, `a_finding_is_kept_until_a_caller_shows_it`, `a_cut_found_during_a_chat_is_reported_there_once_and_then_adopted`, `a_log_cut_while_the_app_was_off_is_not_forgotten_by_a_range_delete`, `a_log_cut_while_the_app_was_off_is_not_forgotten_by_a_restore_merge`, `a_log_cut_while_the_chat_is_open_is_reported_by_the_next_append`
+- **성능·동시성**: `chat_page_after_an_append_decrypts_only_the_new_records`, `a_stalled_chat_worker_does_not_freeze_the_rest_of_the_api`
+- **연락처**: `a_damaged_record_does_not_block_a_fresh_confirmation_and_is_kept_aside`
+- **긴 대화 화면**(JS): `actual UI: a long chat opens at its newest page`, `actual UI: scrolling through a long chat keeps a bounded, unbroken window`, `actual UI: End and sending return a reader of old messages to the newest`, `actual UI: End wins over an older page that is still on its way`, `actual UI: a date divider is added where an older page meets the window`, `actual UI: a page fetched for a cleared transcript is dropped and does not block the next`, `actual UI: the last messages of an ended chat load, also after a failed fetch`, `actual UI: entries missing from the history do not leave the chat empty`
 
 ## 하지 않은 것: 커버리지 기반 퍼징
 

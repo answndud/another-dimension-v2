@@ -43,10 +43,6 @@ jobs:
     name: Tests
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    env:
-      # Unoptimized cryptography makes the tests take four times as long.
-      # Overflow checks and debug assertions stay on.
-      CARGO_PROFILE_TEST_OPT_LEVEL: 1
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.96.0

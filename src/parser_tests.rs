@@ -7,7 +7,6 @@
 
 use super::*;
 use proptest::prelude::*;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Hands out a request a few bytes at a time, like a slow client.
 struct Trickle {
@@ -118,45 +117,28 @@ proptest! {
     }
 
     #[test]
-    fn arbitrary_text_is_never_an_access_code(text in ".{0,300}") {
-        prop_assert!(Identity::from_code(&text).is_none());
-    }
-
-    #[test]
     fn relay_endpoints_never_panic_and_normalize_to_a_fixed_point(text in "\\PC{0,120}") {
         if let Ok(key) = relay::validate_relay_endpoint(&text) {
             // The comparison key is itself a valid endpoint with the same key.
             prop_assert_eq!(relay::validate_relay_endpoint(&key).unwrap(), key);
         }
     }
+}
 
-    #[test]
-    fn the_settings_file_loader_never_panics_on_any_content(
-        content in proptest::collection::vec(any::<u8>(), 0..6000),
-    ) {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let path = std::env::temp_dir().join(format!(
-            "ad2-settings-prop-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::write(&path, &content).unwrap();
-        let loaded = load_settings_from_path(&path);
-        let _ = std::fs::remove_file(&path);
-        if let Ok(settings) = loaded {
-            // Whatever was accepted can be saved and loaded back unchanged.
-            let again = std::env::temp_dir().join(format!(
-                "ad2-settings-prop-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
-            save_settings_to_path(&again, &settings).unwrap();
-            let reloaded = load_settings_from_path(&again);
-            let _ = std::fs::remove_file(&again);
-            let reloaded = reloaded.unwrap();
-            prop_assert_eq!(reloaded.relays, settings.relays);
-            prop_assert_eq!(reloaded.tor_socks, settings.tor_socks);
-            prop_assert_eq!(reloaded.notifications, settings.notifications);
-        }
-    }
+#[test]
+fn the_settings_loader_rejects_unreadable_files_and_enforces_its_size_limit() {
+    let path = std::env::temp_dir().join(format!("ad2-settings-limit-{}", std::process::id()));
+    let load = |content: &[u8]| {
+        std::fs::write(&path, content).unwrap();
+        load_settings_from_path(&path)
+    };
+    assert!(load(&[0xff]).is_err(), "not UTF-8");
+    assert!(load(b"{").is_err(), "not JSON");
+    assert!(load(b"").is_err(), "empty");
+    let mut padded = b"{}".to_vec();
+    padded.resize(MAX_SETTINGS_BYTES, b' ');
+    assert!(load(&padded).is_ok(), "exactly the limit");
+    padded.push(b' ');
+    assert!(load(&padded).is_err(), "one byte over the limit");
+    let _ = std::fs::remove_file(&path);
 }

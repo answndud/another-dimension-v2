@@ -11,6 +11,12 @@ incremental = false
 debug = 0
 incremental = false
 
+# Unoptimized cryptography makes the tests several times slower. Only the dependencies
+# are optimized: they are compiled once and cached, while this crate is compiled on
+# every change.
+[profile.test.package."*"]
+opt-level = 1
+
 [dependencies]
 argon2 = { version = "=0.5.3", default-features = false, features = ["alloc"] }
 base64 = "=0.22.1"
