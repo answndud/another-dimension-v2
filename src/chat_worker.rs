@@ -19,12 +19,38 @@ pub(crate) enum ChatCommand {
     Cancel,
 }
 
+/// Sends commands to the chat worker and ends its wait on the relay sockets.
+pub(crate) struct CommandSender {
+    commands: Sender<ChatCommand>,
+    waker: relay::Waker,
+}
+
+impl CommandSender {
+    pub(crate) fn new(commands: Sender<ChatCommand>, waker: relay::Waker) -> Self {
+        Self { commands, waker }
+    }
+
+    pub(crate) fn send(&self, command: ChatCommand) -> Result<(), mpsc::SendError<ChatCommand>> {
+        self.commands.send(command)?;
+        self.waker.wake();
+        Ok(())
+    }
+}
+
+/// For tests that have no worker waiting on relays.
+#[cfg(test)]
+impl From<Sender<ChatCommand>> for CommandSender {
+    fn from(commands: Sender<ChatCommand>) -> Self {
+        Self::new(commands, relay::wake_pair().unwrap().0)
+    }
+}
+
 pub(crate) struct ChatOperation {
     pub(crate) owner_identity_id: String,
     pub(crate) history_state_lock: Mutex<()>,
     pub(crate) snapshot: Mutex<ChatSnapshot>,
     pub(crate) message_reader: Mutex<Option<MessagePageReader>>,
-    pub(crate) sender: Sender<ChatCommand>,
+    pub(crate) sender: CommandSender,
     pub(crate) cancelled: Arc<AtomicBool>,
 }
 
@@ -152,7 +178,7 @@ pub(crate) fn chat_update(operation: &ChatOperation, update: impl FnOnce(&mut Ch
 }
 
 pub(crate) fn submit_chat_message(
-    sender: &Sender<ChatCommand>,
+    sender: &CommandSender,
     text: String,
     timeout: Duration,
 ) -> Result<(), String> {
@@ -432,6 +458,7 @@ pub(crate) fn spawn_chat_worker(
     operation: Arc<ChatOperation>,
     state_handle: Arc<Mutex<State>>,
     commands: Receiver<ChatCommand>,
+    wake: relay::WakeReceiver,
     role: RoleForChat,
     code: Zeroizing<String>,
     expected_peer: Option<[u8; 32]>,
@@ -462,6 +489,7 @@ pub(crate) fn spawn_chat_worker(
             }
             .map_err(|error| relay_failure_message(&error, "connect", tor_socks.is_some()))?;
             rendezvous.set_cancellation_token(Arc::clone(&cancelled));
+            rendezvous.set_wake(wake);
             let channel = rendezvous
                 .complete_handshake()
                 .map_err(|error| relay_failure_message(&error, "handshake", tor_socks.is_some()))?;
@@ -516,7 +544,8 @@ pub(crate) fn spawn_chat_worker(
                     rendezvous.keep_alive().map_err(|error| {
                         relay_failure_message(&error, "confirmation", tor_socks.is_some())
                     })?;
-                    match commands.recv_timeout(Duration::from_millis(250)) {
+                    // `keep_alive` does the waiting, and a command ends it early.
+                    match commands.try_recv() {
                         Ok(ChatCommand::Confirm) => break verification,
                         Ok(ChatCommand::Cancel) => return Err("취소되었습니다.".to_owned()),
                         Ok(ChatCommand::Send(_, _)) => {}
@@ -531,10 +560,8 @@ pub(crate) fn spawn_chat_worker(
                                         .to_owned()));
                         }
                         Ok(ChatCommand::ResolveHistoryRestore(_)) => {}
-                        Err(RecvTimeoutError::Timeout) => {}
-                        Err(RecvTimeoutError::Disconnected) => {
-                            return Err("취소되었습니다.".to_owned())
-                        }
+                        Err(TryRecvError::Empty) => {}
+                        Err(TryRecvError::Disconnected) => return Err("취소되었습니다.".to_owned()),
                     }
                 }
             };
