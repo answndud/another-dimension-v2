@@ -4215,6 +4215,162 @@ fn manual_anchor_cost_per_append_and_per_conversation_count() {
     );
 }
 
+#[test]
+fn chat_page_after_an_append_decrypts_only_the_new_records() {
+    let _data = IsolatedData::new();
+    let (identity, _) = Identity::create().unwrap();
+    let peer = "8c".repeat(32);
+    let (mut history, _, _) = History::open(&identity, &peer).unwrap();
+    for index in 0..300 {
+        history.append(&message(index, "old")).unwrap();
+    }
+    let mut state = None;
+    // Returns the message times and how many records producing them decrypted.
+    let mut page = |cursor: usize, count: usize, epoch: u64| {
+        super::TEST_DECRYPTED_RECORDS.with(|decrypted| decrypted.set(0));
+        let result = crate::chat_worker::read_chat_history_page(
+            &mut state, &identity, &peer, epoch, cursor, count, 256,
+        );
+        let times = result.map(|page| page.iter().map(|item| item.unix_time).collect::<Vec<_>>());
+        (
+            times,
+            super::TEST_DECRYPTED_RECORDS.with(|count| count.get()),
+        )
+    };
+    let (times, decrypted) = page(0, 300, 1);
+    assert_eq!((times.unwrap().len(), decrypted), (256, 256));
+    let (times, decrypted) = page(256, 300, 1);
+    assert_eq!((times.unwrap().len(), decrypted), (44, 44));
+
+    // Appended through another handle, twice.
+    let (mut other, _, _) = History::open(&identity, &peer).unwrap();
+    other.append(&message(300, "new")).unwrap();
+    let (times, decrypted) = page(300, 301, 1);
+    assert_eq!((times.unwrap(), decrypted), (vec![300], 1));
+    other.append(&message(301, "new")).unwrap();
+    other.append(&message(302, "new")).unwrap();
+    let (times, decrypted) = page(301, 303, 1);
+    assert_eq!((times.unwrap(), decrypted), (vec![301, 302], 2));
+
+    // A cursor going backwards starts from the checkpoint before it, and an epoch
+    // change starts over.
+    let (times, decrypted) = page(302, 303, 1);
+    assert_eq!((times.unwrap(), decrypted), (vec![302], 303 - 256));
+    let (times, decrypted) = page(303, 303, 2);
+    assert_eq!((times.unwrap().len(), decrypted), (0, 303));
+
+    // A partial trailing record fails the request; once it is gone the whole log is
+    // authenticated again.
+    let length = std::fs::metadata(&other.path).unwrap().len();
+    let mut file = OpenOptions::new().append(true).open(&other.path).unwrap();
+    file.write_all(&[0, 0]).unwrap();
+    assert!(page(303, 304, 2).0.is_err());
+    file.set_len(length).unwrap();
+    other.append(&message(303, "new")).unwrap();
+    let (times, decrypted) = page(303, 304, 2);
+    assert_eq!((times.unwrap(), decrypted), (vec![303], 304));
+
+    // A new generation is never resumed into: a longer replacement (as written by a
+    // merge restore) is read from its start.
+    let merged = (0..400)
+        .map(|index| message(1_000 + index, "merged"))
+        .collect::<Vec<_>>();
+    other.replace(&merged).unwrap();
+    let (times, decrypted) = page(304, 400, 2);
+    assert_eq!(times.unwrap(), (1_304..1_400).collect::<Vec<_>>());
+    assert_eq!(decrypted, 400);
+
+    // A deleted history yields nothing from the old file.
+    other.replace(&[]).unwrap();
+    let (times, decrypted) = page(400, 401, 2);
+    assert_eq!((times.unwrap().len(), decrypted), (0, 0));
+}
+
+#[test]
+fn history_reader_resumes_only_within_the_same_authenticated_log() {
+    let _data = IsolatedData::new();
+    let (identity, _) = Identity::create().unwrap();
+    let peer = "8d".repeat(32);
+    let (mut history, _, _) = History::open(&identity, &peer).unwrap();
+    history.append(&message(0, "first")).unwrap();
+    history.append(&message(1, "second")).unwrap();
+    let open = || History::reader_for_identity_copy(&identity, &peer).unwrap();
+    let mut previous = open();
+    while previous.next_record().unwrap().is_some() {}
+    assert!(!open().resume_after(&previous, 1));
+    history.append(&message(2, "third")).unwrap();
+    let mut resumed = open();
+    assert!(resumed.resume_after(&previous, 2));
+    assert_eq!(resumed.next_record().unwrap().unwrap().unix_time, 2);
+
+    // The same records in the wrong order do not authenticate after a resume.
+    let bytes = std::fs::read(&history.path).unwrap();
+    let third = bytes[previous.valid_end() as usize..].to_vec();
+    let mut file = OpenOptions::new().append(true).open(&history.path).unwrap();
+    file.write_all(&third).unwrap();
+    let mut previous = resumed;
+    assert!(previous.next_record().unwrap().is_none());
+    let mut resumed = open();
+    assert!(resumed.resume_after(&previous, 3));
+    assert!(resumed.next_record().is_err());
+
+    // A log shorter than the previous position, and a truncated reader, are refused.
+    file.set_len(previous.valid_end() - 1).unwrap();
+    let mut shorter = open();
+    assert!(!shorter.resume_after(&previous, 3));
+    while shorter.next_record().is_ok() {}
+    assert!(shorter.was_truncated());
+    assert!(!open().resume_after(&shorter, 2));
+}
+
+#[test]
+fn chat_pages_start_at_the_checkpoint_left_by_the_connect_scan() {
+    let _data = IsolatedData::new();
+    let (identity, _) = Identity::create().unwrap();
+    let peer = "8e".repeat(32);
+    let (mut history, _, _) = History::open(&identity, &peer).unwrap();
+    let messages = (0..1_100)
+        .map(|index| message(index, "old"))
+        .collect::<Vec<_>>();
+    history.replace(&messages).unwrap();
+    let (_, count, _, reader) = History::open_for_chat_with_reader(&identity, &peer).unwrap();
+    let mut state = Some(crate::chat_worker::MessagePageReader {
+        peer_id: peer.clone(),
+        epoch: 0,
+        next_index: count,
+        reader: reader.unwrap(),
+    });
+    // The newest page, then older ones: each costs at most one interval more than itself.
+    for cursor in [844, 588, 332, 76, 844] {
+        super::TEST_DECRYPTED_RECORDS.with(|decrypted| decrypted.set(0));
+        let page = crate::chat_worker::read_chat_history_page(
+            &mut state, &identity, &peer, 0, cursor, count, 256,
+        )
+        .unwrap();
+        assert_eq!(
+            page.iter().map(|item| item.unix_time).collect::<Vec<_>>(),
+            (cursor as u64..cursor as u64 + 256).collect::<Vec<_>>()
+        );
+        let decrypted = super::TEST_DECRYPTED_RECORDS.with(|count| count.get());
+        assert_eq!(decrypted, 256 + cursor as u64 % 256, "cursor {cursor}");
+    }
+
+    // A checkpoint that points at another record fails instead of returning it, and
+    // is forgotten.
+    let page = state.as_mut().unwrap();
+    page.reader.checkpoints[0] = page.reader.checkpoints[1];
+    assert!(crate::chat_worker::read_chat_history_page(
+        &mut state, &identity, &peer, 0, 300, count, 256
+    )
+    .is_err());
+    assert!(state.is_none());
+    let page = crate::chat_worker::read_chat_history_page(
+        &mut state, &identity, &peer, 0, 300, count, 256,
+    )
+    .unwrap();
+    assert_eq!(page[0].unix_time, 300);
+}
+
 fn listed_count_and_cost(identity: &Identity, cache: &super::ListCache) -> (usize, u64) {
     super::TEST_DECRYPTED_RECORDS.with(|count| count.set(0));
     let listed = History::list_with(identity, cache).unwrap();

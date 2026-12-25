@@ -76,6 +76,7 @@ pub(crate) fn chat_start(
     };
     let operation_id = random_token()?;
     let (sender, receiver) = mpsc::channel();
+    let (waker, wake) = relay::wake_pair()?;
     let operation = Arc::new(ChatOperation {
         owner_identity_id: identity.public_id().to_owned(),
         history_state_lock: Mutex::new(()),
@@ -104,7 +105,7 @@ pub(crate) fn chat_start(
             message_epoch: 0,
         }),
         message_reader: Mutex::new(None),
-        sender,
+        sender: CommandSender::new(sender, waker),
         cancelled: Arc::new(AtomicBool::new(false)),
     });
     let cancelled = Arc::clone(&operation.cancelled);
@@ -128,6 +129,7 @@ pub(crate) fn chat_start(
         operation,
         state_handle,
         receiver,
+        wake,
         role,
         code,
         expected_peer,
